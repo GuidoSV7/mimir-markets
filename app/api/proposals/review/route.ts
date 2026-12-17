@@ -16,7 +16,6 @@ import { createHash } from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { authorizeRequest } from "@/lib/api/policy";
 import { apiError } from "@/lib/api/errors";
-import { isDbConfigured } from "@/lib/db";
 import {
   isDbConfigured,
   claimProposalForReview,

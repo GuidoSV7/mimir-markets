@@ -19,7 +19,8 @@ mod resolve;
 mod storage;
 mod types;
 mod util;
-mod contract;
+/// Offline, chain-free check of a recorded settlement (#805).
+pub mod settlement_verifier;
 
 pub use contract::{MimirMarket, MimirMarketClient};
 pub use types::*;
@@ -56,3 +57,21 @@ mod test_batch_read;
 mod test_batch_get_claims;
 #[cfg(test)]
 mod test_rematch_status;
+#[cfg(test)]
+mod test_claim_history;
+#[cfg(test)]
+mod test_creator_index;
+#[cfg(test)]
+mod test_fee_liabilities;
+#[cfg(test)]
+mod test_fee_policy_compat;
+#[cfg(test)]
+mod test_payout_preview_completeness;
+#[cfg(test)]
+mod test_resolution_expiration_policy;
+#[cfg(test)]
+mod test_rounding_policy;
+#[cfg(test)]
+mod test_settlement_verifier;
+#[cfg(test)]
+mod test_statement;

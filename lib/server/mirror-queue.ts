@@ -570,12 +570,6 @@ export async function pendingMirrorQueueFor(
     { ok: true; challengers: Array<{ address: string; stake: number }> } | { ok: false }
   >();
 
-  // Cache challenger lookups per claim so shared claims across multiple baskets
-  // are queried once and failures are not double-counted.
-  const challengersByClaim = new Map<
-    number,
-    { ok: true; challengers: Array<{ address: string; stake: number }> } | { ok: false }
-  >();
 
   const pending: PendingMirror[] = [];
   const snapshots: Record<string, BasketCompositionSnapshot> = {};

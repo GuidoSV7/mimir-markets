@@ -153,8 +153,6 @@ export interface ModeDecision {
   rationale: string;
   /** Reason a proposal was downgraded or skipped. */
   blockedBy?: string;
-  /** Distinct machine-readable decision code for creator reports. */
-  decisionCode: CreatorDecisionCode;
 }
 
 /**

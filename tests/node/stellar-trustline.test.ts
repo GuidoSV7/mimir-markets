@@ -8,8 +8,6 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { Account, Keypair } from "@stellar/stellar-sdk";
-
 import { Account, Keypair, StrKey } from "@stellar/stellar-sdk";
 
 import {
@@ -17,7 +15,6 @@ import {
   isRejection,
   isTransportUnavailable,
   readUsdcTrustline,
-  toWalletError,
   WalletError,
   type HorizonAccount,
   type HorizonBalanceLine,
