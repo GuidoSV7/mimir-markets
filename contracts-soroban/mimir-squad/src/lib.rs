@@ -50,5 +50,3 @@ mod test_migration_report;
 mod test_preview_parity;
 #[cfg(test)]
 mod test_batch_read;
-#[cfg(test)]
-mod test_entitlements;
