@@ -55,6 +55,12 @@ export interface CopyPermissionFeedbackInput {
   onchainBalanceAtomic?: bigint | null;
   /** Amount spent in current period (atomic units). */
   spentInPeriodAtomic?: bigint;
+  /**
+   * Sum of stakes in open (unclosed) copy positions, in atomic USDC at 7 decimals.
+   * When supplied, exposed in the feedback view so callers can distinguish
+   * principal at risk from realized (settled) loss.
+   */
+  principalAtRiskAtomic?: bigint;
   /** Cache freshness metadata. */
   freshness?: { timestamp: number; ttlMs?: number; isStale?: boolean } | null;
   /** Upstream fetch in flight. */
@@ -88,6 +94,8 @@ export interface CopyPermissionFeedbackView {
   totalOpenExposureAtomic: string | null;
   maxRealizedLossAtomic: string | null;
   signedAllowanceAtomic: string | null;
+  /** Principal in open (unclosed) copy positions, in atomic USDC (7 decimals). Null when not supplied. */
+  principalAtRiskAtomic: string | null;
   /** Live contract-backed amounts in atomic USDC (7 decimals) */
   onchainAllowanceAtomic: string | null;
   onchainBalanceAtomic: string | null;
@@ -128,6 +136,7 @@ function emptyFeedback(
     totalOpenExposureAtomic: null,
     maxRealizedLossAtomic: null,
     signedAllowanceAtomic: null,
+    principalAtRiskAtomic: null,
     onchainAllowanceAtomic: null,
     onchainBalanceAtomic: null,
     remainingAllowanceAtomic: null,
@@ -360,8 +369,9 @@ export function buildCopyPermissionFeedback(
     totalOpenExposureAtomic: totalOpenExposureAtomic.toString(),
     maxRealizedLossAtomic: p.maxRealizedLossAtomic,
     signedAllowanceAtomic: signedAllowance.toString(),
-    onchainAllowanceAtomic: onchainAllowance !== null ? onchainAllowance.toString() : null,
-    onchainBalanceAtomic: onchainBalance !== null ? onchainBalance.toString() : null,
+    principalAtRiskAtomic: input.principalAtRiskAtomic !== undefined ? input.principalAtRiskAtomic.toString() : null,
+    onchainAllowanceAtomic: onchainAllowance === null ? null : onchainAllowance.toString(),
+    onchainBalanceAtomic: onchainBalance === null ? null : onchainBalance.toString(),
     remainingAllowanceAtomic: remaining.toString(),
     hasSufficientAllowance,
     hasSufficientBalance,
@@ -380,7 +390,66 @@ export function buildCopyPermissionFeedback(
 }
 
 /**
- * Reads live SAC allowance and balance on chain, then builds contract-backed feedback.
+ * Build permission feedback synchronously from the record alone, without a live
+ * Soroban RPC round-trip. Used by the grant/revoke API route immediately after
+ * persisting the record, before an on-chain read is available.
+ *
+ * On-chain fields (`onchainAllowanceAtomic`, `onchainBalanceAtomic`) are omitted,
+ * so the resulting status will be `dependency_failure` for an active permission —
+ * the client is expected to follow up with a live read. For revoked/paused/expired
+ * permissions the lifecycle status is returned immediately without a chain call.
+ */
+export async function evaluateCopyPermissionOnchain(
+  permission: CopyPermission,
+): Promise<CopyPermissionFeedbackView> {
+  return buildCopyPermissionFeedback({
+    permission,
+    configuredUsdc: getUsdcSacId() ?? undefined,
+    configuredSpender: configuredSpender() ?? undefined,
+    now: Date.now(),
+    // No chain read available yet; the client will refresh with live state.
+    onchainAllowanceAtomic: null,
+  });
+}
+
+/**
+ * Spend-permission explanation used by the revoke confirmation dialog.
+ *
+ * Revoking a copy permission is owner-signed and stops Mimir from executing
+ * further copies, but it does not revoke the underlying on-chain USDC SAC
+ * spend allowance. That allowance must be revoked separately through the
+ * agent API's `revokeSpend` flow. This module exposes the shared copy for
+ * the confirmation dialog and any other surface that needs to explain the
+ * revocation semantics.
+ */
+export interface RevokeConfirmationCopy {
+  /** Title for the confirmation dialog. */
+  title: string;
+  /** Short summary of the action being confirmed. */
+  summary: string;
+  /** What stops when the permission is revoked. */
+  stops: string[];
+  /** What does not stop and must be revoked separately. */
+  doesNotStop: string[];
+  /** Link to the spend-permission explanation. */
+  spendPermissionHeleHhref: string;
+  /** Label for the spend-permission link. */
+  spendPermissionHelpLabel: string;
+  /** Label for the confirm button. */
+  confirmLabel: string;
+  /** Label for the cancel button. */
+  cancelLabel: string;
+}
+
+const SPEND_PERMISSION_HELP_HREF = "/docs/spend-permissions";
+
+/**
+ * Builds the confirmation copy for the revoke copy permission dialog.
+ *
+ * This is a pure helper so the copy can be unit tested independently of the
+ * dialog component and the wallet signing flow. The dialog must not call
+ * `Delete /api/copy/permissions` or request a wallet signature until the
+ * user confirms.
  */
 export async function evaluateCopyPermissionOnchain(
   permission: CopyPermission,
