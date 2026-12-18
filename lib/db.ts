@@ -1499,7 +1499,7 @@ export interface MarketProposalRow {
   blocked_by: string | null;
   claim_id: number | null;
   /** Explicit review queue state. */
-  review_status: "queued" | "in_review" | "approved" | "rejected" | "cancelled" | "stale" | "dependency_failed";
+  review_status: ReviewStatus;
   /** When the proposal entered the review queue. */
   queued_at: number | null;
   /** When review was claimed by a reviewer. */
@@ -1681,6 +1681,18 @@ export async function markProposalDependencyFailed(proposalId: string, reason: s
     args: [Date.now(), reason, proposalId],
   });
   return (result.rowCount ?? 0) > 0;
+}
+
+/**
+ * Fetch a single proposal by its proposal_id.
+ */
+export async function getProposal(proposalId: string): Promise<MarketProposalRow | null> {
+  const pool = await getDb();
+  const result = await execute(pool, {
+    sql: "SELECT * FROM market_proposals WHERE proposal_id = ?",
+    args: [proposalId],
+  });
+  return (result.rows[0] as unknown as MarketProposalRow) ?? null;
 }
 
 /** Link a published claim back to the proposal that produced it. */
