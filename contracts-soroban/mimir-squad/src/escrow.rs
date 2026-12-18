@@ -76,3 +76,17 @@ pub fn try_balance(env: &Env, usdc: &Address) -> Option<i128> {
         _ => None,
     }
 }
+
+/// Read-only preview of the value a cancellation would move. Performs no
+/// transfer, no authority change and no storage write: it only reports the
+/// escrow balance the pool currently holds against its refundable liabilities.
+pub fn preview_refund_capacity(env: &Env, usdc: &Address, refundable: i128) -> i128 {
+    let held = balance(env, usdc);
+    if refundable <= 0 {
+        0
+    } else if refundable < held {
+        refundable
+    } else {
+        held
+    }
+}
