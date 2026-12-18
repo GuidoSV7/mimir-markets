@@ -9,6 +9,14 @@
  * Monetary fields (`memberStakeAtomic`, `mirrorAmountAtomic`) are returned as
  * exact 7-decimal atomic USDC base-10 integer strings; consumers apply display
  * formatting at the UI boundary.
+ *
+ * Response shape:
+ *  - `mirrors`        — pending mirrors computed from available sources
+ *  - `ineligible`     — suggestions no longer actionable, each with a reason
+ *  - `following`      — basket IDs the subscriber follows (empty if unavailable)
+ *  - `status`         — `"invalid_subscriber" | "no_subscriptions" | "complete" | "incomplete"`
+ *  - `complete`       — `true` when every required source succeeded
+ *  - `failureSummary` — bounded failure summary when `complete === false`, else `null`
  */
 
 import { NextResponse, type NextRequest } from "next/server";
@@ -16,8 +24,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { apiError } from "@/lib/api/errors";
 import { clientIpFrom } from "@/lib/api/origin";
 import { authorizeRequest } from "@/lib/api/policy";
-import { listBasketSubscriptions } from "@/lib/db";
-import { classifyMirrorsFor, previewFollowerMirror, previewFollowerMirrors } from "@/lib/server/mirror-queue";
+import { pendingMirrorQueueFor, previewFollowerMirror, previewFollowerMirrors } from "@/lib/server/mirror-queue";
 import { parseAddressParam } from "@/lib/server/api-validation";
 
 export const dynamic = "force-dynamic";
@@ -33,7 +40,9 @@ export async function GET(req: NextRequest) {
     return NextResponse.json(gate.error.body, { status: gate.error.status, headers: gate.error.headers });
   }
 
-  // Stellar strkey, checked with StrKey and used verbatim.
+  // Stellar strkey, checked with StrKey and used verbatim. The
+  // `/^0x[0-9a-fA-F]{40}$/` this used to carry did not just skip normalisation —
+  // it rejected every real Stellar address, so this endpoint 400'd for all callers.
   const subscriber = parseAddressParam(rawSubscriber);
   if (!subscriber) {
     const err = apiError("invalid_request", "subscriber must be a Stellar address");
@@ -53,21 +62,26 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  const [queue, subscriptions] = await Promise.all([
-    classifyMirrorsFor(subscriber).catch(() => ({ pending: [], ineligible: [] })),
-    listBasketSubscriptions(subscriber).catch(() => []),
-  ]);
+  const result = await pendingMirrorQueueFor(subscriber);
+  const body = {
+    mirrors: result.mirrors,
+    ineligible: result.ineligible,
+    following: result.following,
+    status: result.status,
+    complete: result.complete,
+    failureSummary: result.failureSummary,
+  };
 
   if (includePreviews) {
     const previews = await previewFollowerMirrors({ subscriber }).catch(() => []);
     return NextResponse.json(
-      { mirrors: queue.pending, ineligible: queue.ineligible, following: subscriptions, previews },
+      { ...body, previews },
       { headers: { "cache-control": "no-store" } },
     );
   }
 
   return NextResponse.json(
-    { mirrors: queue.pending, ineligible: queue.ineligible, following: subscriptions },
+    body,
     { headers: { "cache-control": "no-store" } },
   );
 }
