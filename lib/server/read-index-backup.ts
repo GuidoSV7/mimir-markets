@@ -374,6 +374,10 @@ function toPgPlaceholders(count: number): string {
   return Array.from({ length: count }, (_, i) => `$${i + 1}`).join(", ");
 }
 
+export function buildUpsertStatements(name: ReadIndexTableName, rows: BackupRow[]): SqlValue[] {
+  return upsertStatements(name, rows);
+}
+
 export function upsertStatements(name: ReadIndexTableName, rows: BackupRow[]): SqlValue[] {
   const spec = TABLE_SPECS[name];
   const columns = spec.columns;
