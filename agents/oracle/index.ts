@@ -131,6 +131,7 @@ import {
 import { normalizeQuorum } from "../../lib/council/quorum";
 // Confidence tiers + fetcher-trust cap: pure and fixture-calibrated (#97).
 import { applyFetcherTrust, tierVerdict } from "../../lib/oracle/confidence-tiers";
+import { evaluateClaim as evaluateClaimPure, type EvaluateClaimDeps } from "./evaluate";
 import { RiskManager } from "../../lib/oracle-risk";
 import { isSportsEventFinal } from "./sports-finality";
 import { buildBacklogHealthReport, formatBacklogHealthReport, type BacklogClaimSnapshot } from "./backlog-health";
