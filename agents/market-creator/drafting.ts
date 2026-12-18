@@ -7,6 +7,18 @@
  */
 
 import { extractUsdThresholds, cryptoThresholdReason } from "./thresholds.js";
+import { buildCandidateSignature } from "./dedupe.js";
+import {
+  bumpCategoryUsage,
+  checkCategoryCreatorCap,
+  normalizeCategory,
+  type CategoryCapPolicy,
+  type CategoryExposureBucket,
+} from "../../lib/market-creator/category-caps.js";
+import { checkCreatorExposureCap } from "../../lib/market-creator/exposure-caps.js";
+import type { CreatorDecisionCode } from "../../lib/market-creator/mode-matrix.js";
+
+export type { CreatorDecisionCode };
 
 export interface ClaimCandidate {
   question: string;
@@ -18,6 +30,7 @@ export interface ClaimCandidate {
   sourceId?: string;
   /** Capture version of the source snapshot the candidate was drafted from. */
   captureVersion?: string;
+  qualityScore?: number;
   [key: string]: unknown;
 }
 
@@ -168,3 +181,258 @@ export async function draftClaimCandidates(
  * mentions in a drafted question without running the full filter.
  */
 export { extractUsdThresholds, cryptoThresholdReason };
+
+// ── Creator decision reporting ────────────────────────────────────────────────
+
+export interface CreatorCandidateDecision {
+  candidate: ClaimCandidate;
+  accepted: boolean;
+  decisionCode: CreatorDecisionCode;
+  reason?: string;
+  category?: string;
+  /** Set when `decisionCode === "category_budget_exhausted"`. */
+  limitedBy?: "markets" | "exposure";
+  openExposureUsdc?: number;
+  nextExposureUsdc?: number;
+}
+
+export interface CreatorRunReport {
+  accepted: ClaimCandidate[];
+  rejected: CreatorCandidateDecision[];
+  decisions: CreatorCandidateDecision[];
+  countsByDecisionCode: Partial<Record<CreatorDecisionCode, number>>;
+  summary: {
+    total: number;
+    accepted: number;
+    rejected: number;
+    sourceQualityRejected: number;
+    categoryBudgetExhausted: number;
+    exposureCapExceeded: number;
+    duplicateRejected: number;
+  };
+  openExposureUsdc: number;
+  remainingExposureUsdc: number;
+  categoryUsage: Record<string, CategoryExposureBucket>;
+}
+
+export interface EvaluateCreatorCandidatesOptions {
+  /** Stake posted per market in display USDC. */
+  stakeUsdc: number;
+  /** Creator's current open exposure in display USDC before this batch. */
+  openExposureUsdc: number;
+  /** Hard ceiling on total open creator exposure in display USDC. */
+  maxOpenExposureUsdc: number;
+  /** Per-category open-market and USDC exposure cap policy. */
+  categoryCaps: CategoryCapPolicy;
+  /** Current open inventory per normalised category. */
+  byCategory?: Record<string, CategoryExposureBucket>;
+  /** Optional minimum quality score (0-100); candidates below this fail source quality. */
+  minQualityScore?: number;
+  /** Optional allowlist of resolution URLs; candidates outside it fail source quality. */
+  allowedResolutionUrls?: ReadonlySet<string> | readonly string[];
+  /** Optional existing candidate signatures to dedupe against. */
+  seenSignatures?: ReadonlySet<string>;
+  /** Optional operational kill-switch check per category. */
+  isCategoryEnabled?: (category: string | undefined) => boolean;
+}
+
+function normaliseUrlForAllowlist(url: string): string {
+  return url.trim().replace(/\/+$/, "").toLowerCase();
+}
+
+/**
+ * Evaluate drafted candidates and build a structured creator report with
+ * distinct decision codes separating category budget exhaustion from
+ * source-quality rejection, duplicate detection, and global USDC exposure caps.
+ *
+ * Preserves exact USDC exposure checks via `checkCreatorExposureCap` and
+ * `checkCategoryCreatorCap`, updating local accounting optimistically after
+ * each accepted candidate.
+ */
+export function evaluateCreatorCandidates(
+  candidates: readonly ClaimCandidate[],
+  options: EvaluateCreatorCandidatesOptions,
+): CreatorRunReport {
+  const seen = new Set<string>(options.seenSignatures ?? []);
+  const allowedUrls = options.allowedResolutionUrls
+    ? new Set(
+        Array.from(options.allowedResolutionUrls, (url) => normaliseUrlForAllowlist(url)),
+      )
+    : null;
+
+  const categoryUsage: Record<string, CategoryExposureBucket> = {};
+  for (const [key, bucket] of Object.entries(options.byCategory ?? {})) {
+    const id = normalizeCategory(key);
+    if (!id) continue;
+    categoryUsage[id] = {
+      openMarkets: bucket.openMarkets,
+      openExposureUsdc: bucket.openExposureUsdc,
+      claimIds: [...bucket.claimIds],
+    };
+  }
+
+  let openExposureUsdc = options.openExposureUsdc;
+  const accepted: ClaimCandidate[] = [];
+  const rejected: CreatorCandidateDecision[] = [];
+  const decisions: CreatorCandidateDecision[] = [];
+  const countsByDecisionCode: Partial<Record<CreatorDecisionCode, number>> = {};
+
+  function record(decision: CreatorCandidateDecision): void {
+    decisions.push(decision);
+    countsByDecisionCode[decision.decisionCode] =
+      (countsByDecisionCode[decision.decisionCode] ?? 0) + 1;
+    if (decision.accepted) {
+      accepted.push(decision.candidate);
+    } else {
+      rejected.push(decision);
+    }
+  }
+
+  for (const candidate of candidates) {
+    const categoryKey = normalizeCategory(candidate.category) ?? undefined;
+
+    // 1. Source-quality checks (score, URL allowlist, crypto threshold sanity).
+    if (
+      options.minQualityScore !== undefined &&
+      (typeof candidate.qualityScore !== "number" ||
+        candidate.qualityScore < options.minQualityScore)
+    ) {
+      record({
+        candidate,
+        accepted: false,
+        decisionCode: "source_quality_rejected",
+        category: categoryKey,
+        reason: `quality ${String(candidate.qualityScore)} < ${options.minQualityScore}`,
+      });
+      continue;
+    }
+
+    if (allowedUrls !== null) {
+      const candidateUrl = normaliseUrlForAllowlist(candidate.resolutionUrl ?? "");
+      if (!candidateUrl || !allowedUrls.has(candidateUrl)) {
+        record({
+          candidate,
+          accepted: false,
+          decisionCode: "source_quality_rejected",
+          category: categoryKey,
+          reason: `resolutionUrl not in allowlist: ${candidate.resolutionUrl}`,
+        });
+        continue;
+      }
+    }
+
+    if (candidate.threshold !== undefined) {
+      const thresholdIssue = cryptoThresholdReason(candidate.threshold);
+      if (thresholdIssue !== null) {
+        record({
+          candidate,
+          accepted: false,
+          decisionCode: "source_quality_rejected",
+          category: categoryKey,
+          reason: thresholdIssue,
+        });
+        continue;
+      }
+    }
+
+    // 2. Duplicate check against existing and already-admitted candidates.
+    const signature = buildCandidateSignature(candidate);
+    if (seen.has(signature)) {
+      record({
+        candidate,
+        accepted: false,
+        decisionCode: "duplicate_candidate",
+        category: categoryKey,
+        reason: `duplicate candidate signature: ${signature}`,
+      });
+      continue;
+    }
+
+    // 3. Exact global USDC exposure cap check.
+    const exposureGate = checkCreatorExposureCap({
+      openExposureUsdc,
+      stakeUsdc: options.stakeUsdc,
+      maxOpenExposureUsdc: options.maxOpenExposureUsdc,
+    });
+    if (!exposureGate.allowed) {
+      record({
+        candidate,
+        accepted: false,
+        decisionCode: "exposure_cap_exceeded",
+        category: categoryKey,
+        reason: exposureGate.blockedBy,
+        openExposureUsdc: exposureGate.openExposureUsdc,
+        nextExposureUsdc: exposureGate.nextExposureUsdc,
+      });
+      continue;
+    }
+
+    // 4. Per-category budget & kill-switch check.
+    const bucket = (categoryKey ? categoryUsage[categoryKey] : undefined) ?? {
+      openMarkets: 0,
+      openExposureUsdc: 0,
+      claimIds: [],
+    };
+    const categoryGate = checkCategoryCreatorCap({
+      category: candidate.category,
+      policy: options.categoryCaps,
+      openMarkets: bucket.openMarkets,
+      openExposureUsdc: bucket.openExposureUsdc,
+      stakeUsdc: options.stakeUsdc,
+      categoryEnabled: options.isCategoryEnabled
+        ? options.isCategoryEnabled(candidate.category)
+        : true,
+    });
+    if (!categoryGate.allowed) {
+      const decisionCode: CreatorDecisionCode =
+        categoryGate.reason === "cap_exceeded"
+          ? "category_budget_exhausted"
+          : categoryGate.reason === "category_disabled"
+            ? "category_disabled"
+            : "category_cap_invalid";
+      record({
+        candidate,
+        accepted: false,
+        decisionCode,
+        category: categoryGate.category ?? categoryKey,
+        limitedBy: categoryGate.reason === "cap_exceeded" ? categoryGate.limitedBy : undefined,
+        reason: categoryGate.blockedBy,
+        openExposureUsdc: categoryGate.openExposureUsdc,
+        nextExposureUsdc: categoryGate.nextExposureUsdc,
+      });
+      continue;
+    }
+
+    // 5. Accepted — update seen set and optimistic USDC / category accounting.
+    seen.add(signature);
+    openExposureUsdc = exposureGate.nextExposureUsdc;
+    bumpCategoryUsage(categoryUsage, candidate.category, options.stakeUsdc);
+    record({
+      candidate,
+      accepted: true,
+      decisionCode: "approved",
+      category: categoryGate.category ?? categoryKey,
+      openExposureUsdc: exposureGate.openExposureUsdc,
+      nextExposureUsdc: exposureGate.nextExposureUsdc,
+    });
+  }
+
+  return {
+    accepted,
+    rejected,
+    decisions,
+    countsByDecisionCode,
+    summary: {
+      total: candidates.length,
+      accepted: accepted.length,
+      rejected: rejected.length,
+      sourceQualityRejected: countsByDecisionCode.source_quality_rejected ?? 0,
+      categoryBudgetExhausted: countsByDecisionCode.category_budget_exhausted ?? 0,
+      exposureCapExceeded: countsByDecisionCode.exposure_cap_exceeded ?? 0,
+      duplicateRejected: countsByDecisionCode.duplicate_candidate ?? 0,
+    },
+    openExposureUsdc,
+    remainingExposureUsdc: Math.max(0, options.maxOpenExposureUsdc - openExposureUsdc),
+    categoryUsage,
+  };
+}

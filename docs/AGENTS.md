@@ -472,3 +472,24 @@ that change reviewable:
 - **Same-account mutual exclusion**: Only one active signing operation is allowed per normalized Stellar account at a time across tabs (`active_in_other_tab` / `active_in_same_tab`), while independent accounts can sign concurrently and sequential prompts proceed immediately after `release()`.
 - **Heartbeat & bounded `uncertain_recovery`**: Active leases refresh via heartbeat (`heartbeat()` / 5 s interval, 30 s default TTL). If an owning tab unloads (`pagehide` / `beforeunload`) without releasing or its lease expires (`now > expiresAt`), the record transitions to bounded `status: "uncertain_recovery"` (capped by `maxRecords` and `recoveryRetentionMs`) instead of silently stealing ownership. Subsequent prompts for that account remain blocked until the user explicitly acknowledges recovery via `acknowledgeUncertainRecovery` / `dismissSigningRecovery` or opts into retry (`acknowledgeUncertainRecovery: true`).
 - **Injectable test boundary & React integration**: `createWalletSigningCoordinator({ storage, channel, events, now, ... })` injects storage, channels, lifecycle events, and clock deterministically for Node tests without browser globals. `WalletProvider` (`lib/wallet.tsx`) wraps `signTransaction`, `signAuthEntry`, and `signMessage` and exposes non-breaking optional fields on `WalletContextValue` (`signingOwnership`, `signingBlockedByOtherTab`, `signingRecovery`, `acknowledgeSigningRecovery`, `dismissSigningRecovery`, `retryAfterSigningRecovery`). `ensureUsdcTrustline` (`lib/stellar-trustline.ts`) acquires an `"enable_trustline"` lease and unwraps the underlying signer via `resolveUncoordinatedSignTransaction` so it never self-deadlocks against `WalletProvider.signTransaction`.
+
+## Market-creator decision codes
+
+`decideMode()` (`lib/market-creator/mode-matrix.ts`) and
+`evaluateCreatorCandidates()` (`agents/market-creator/drafting.ts`) attach a
+machine-readable `decisionCode` (`CreatorDecisionCode`) to every candidate
+decision so category budget exhaustion is never conflated with source-quality
+rejection:
+
+- `category_budget_exhausted` — category open-market count or USDC exposure cap
+  reached (`limitedBy` / `categoryBudgetLimitedBy` distinguishes `"markets"` vs
+  `"exposure"`).
+- `source_quality_rejected` — candidate failed quality score, resolution URL
+  allowlist, or crypto threshold sanity checks.
+- `exposure_cap_exceeded` — posting the stake would exceed the global USDC
+  open-exposure ceiling (exact equality at the ceiling remains allowed).
+- `duplicate_candidate` — candidate matches an existing or already-admitted
+  signature.
+- `category_disabled` / `category_cap_invalid` — category kill switch or
+  unresolved fail-closed category cap configuration.
+- `approved` / `held_for_review` / `open_duel_invite` — candidate admitted.
