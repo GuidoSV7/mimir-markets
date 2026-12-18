@@ -30,7 +30,7 @@ import { createHash } from "node:crypto";
 import { isVerdict, type Verdict } from "../verdict";
 
 /** Claim lifecycle states the quorum gate cares about. */
-export type ClaimSettleState = "open" | "active" | "resolved" | "cancelled" | "paused";
+export type ClaimSettleState = "open" | "active" | "resolved" | "cancelled" | "paused" | "expired";
 
 /**
  * What happened to one persona vote attempt before it may enter the ballot.
@@ -44,6 +44,8 @@ export type ClaimSettleState = "open" | "active" | "resolved" | "cancelled" | "p
  * - **paused** — persona or claim is paused; vote does not count.
  * - **dependency_failure** — network / timeout / 5xx; treated as abstention for
  *   tally purposes but recorded so fallback reasons stay auditable.
+ * - **equivocation** — persona submitted contradictory/conflicting votes.
+ * - **expired** — ballot or vote submission deadline has elapsed.
  */
 export type VoteDisposition =
   | "valid"
@@ -58,7 +60,9 @@ export type VoteDisposition =
    * abstention (never as a decisive or DRAW vote) so missing votes cannot be
    * mistaken for consensus.
    */
-  | "deadline_abstention";
+  | "deadline_abstention"
+  | "equivocation"
+  | "expired";
 
 export type FallbackAction =
   /** Decisive votes met quorum — use the council tally. */
@@ -76,7 +80,9 @@ export type FallbackAction =
   /** Ballot commitment failed verification or ballot was altered after the approved voting boundary. */
   | "abort_invalid_commitment"
   /** Deadline passed with too few decisive votes — oracle settles solo, never by default consensus. */
-  | "fallback_deadline";
+  | "fallback_deadline"
+  /** Ballot or settlement window has expired — council settlement aborted. */
+  | "abort_expired";
 
 export interface QuorumConfig {
   /**
@@ -167,6 +173,14 @@ export interface VoteAttemptInput {
    * deduplicated retries reference the original arrival identity.
    */
   arrivalId?: string;
+  /** True when this vote submission or ballot is explicitly expired. */
+  expired?: boolean;
+  /** Deadline timestamp in ms; submission past this is marked expired. */
+  ballotDeadlineMs?: number;
+  /** Submission timestamp in ms. */
+  submittedAtMs?: number;
+  /** Explicitly marks this attempt as an equivocation / conflicting vote. */
+  equivocated?: boolean;
 }
 
 export interface ClassifiedVote {
@@ -301,9 +315,35 @@ export interface BallotCommitmentVerification {
   expectedHash?: string;
 }
 
-export interface QuorumEvaluationOptions {
+export interface BuildBallotOptions {
+  /**
+   * When true, conflicting verdicts for the same persona are treated as
+   * equivocation rather than benign duplicates.
+   */
+  rejectEquivocation?: boolean;
+  /**
+   * Strategy when a persona submits conflicting verdicts:
+   * - "disqualify_all": evict the prior vote and reject both attempts as
+   *   "equivocation" (default when rejectEquivocation is true).
+   * - "reject_subsequent": keep the prior vote, reject the later one as "equivocation".
+   * - "drop_duplicate": legacy behaviour (keep the prior vote, mark the later one "duplicated").
+   */
+  equivocationPolicy?: "disqualify_all" | "reject_subsequent" | "drop_duplicate";
+}
+
+export interface QuorumEvaluationOptions extends BuildBallotOptions {
   claimState?: ClaimSettleState;
   strictConfig?: boolean;
+  /** True when the ballot or settlement period has expired. */
+  ballotExpired?: boolean;
+  /** Age of the ballot in ms. */
+  ballotAgeMs?: number;
+  /** Max allowed age for a ballot in ms before it is considered expired. */
+  maxBallotAgeMs?: number;
+  /** Timestamp in ms after which the ballot is expired. */
+  ballotDeadlineMs?: number;
+  /** Reference timestamp in ms (defaults to Date.now()). */
+  nowMs?: number;
   /** Pre-sealed ballot commitment verified before outcome evaluation. */
   commitment?: CouncilBallotCommitment;
   /** Expected claim id verified against `commitment` or used to seal one. */
@@ -349,6 +389,8 @@ const EMPTY_DISPOSITIONS = (): Record<VoteDisposition, number> => ({
   paused: 0,
   dependency_failure: 0,
   deadline_abstention: 0,
+  equivocation: 0,
+  expired: 0,
 });
 
 /**
@@ -516,6 +558,46 @@ export function classifyVoteAttempt(input: VoteAttemptInput): ClassifiedVote {
         slug,
         disposition: "paused",
         reason: "persona is paused",
+        decisive: false,
+      },
+      input,
+    );
+  }
+
+  if (input.claimState === "expired" || input.expired) {
+    return attachVoteMetadata(
+      {
+        slug,
+        disposition: "expired",
+        reason: "ballot or vote submission has expired",
+        decisive: false,
+      },
+      input,
+    );
+  }
+
+  if (
+    input.ballotDeadlineMs != null &&
+    input.submittedAtMs != null &&
+    input.submittedAtMs > input.ballotDeadlineMs
+  ) {
+    return attachVoteMetadata(
+      {
+        slug,
+        disposition: "expired",
+        reason: `vote submitted at ${input.submittedAtMs}ms exceeds deadline ${input.ballotDeadlineMs}ms`,
+        decisive: false,
+      },
+      input,
+    );
+  }
+
+  if (input.equivocated) {
+    return attachVoteMetadata(
+      {
+        slug,
+        disposition: "equivocation",
+        reason: "conflicting vote attempt detected (equivocation)",
         decisive: false,
       },
       input,
@@ -740,8 +822,13 @@ export function classifyVoteAttempt(input: VoteAttemptInput): ClassifiedVote {
  *   idempotently and reference the original arrival identity.
  * - Conflicting duplicates (different verdict or confidence) are rejected as
  *   duplicated and surfaced as explicit inconsistencies in `conflicts`.
+ * - With `rejectEquivocation` / `equivocationPolicy`, conflicting verdicts are
+ *   rejected as "equivocation" (and by default the persona is disqualified).
  */
-export function buildBallot(classified: ClassifiedVote[]): {
+export function buildBallot(
+  classified: ClassifiedVote[],
+  opts?: BuildBallotOptions,
+): {
   ballot: ClassifiedVote[];
   rejected: ClassifiedVote[];
   conflicts: DuplicateVoteConflict[];
@@ -750,13 +837,52 @@ export function buildBallot(classified: ClassifiedVote[]): {
   const ballot: ClassifiedVote[] = [];
   const rejected: ClassifiedVote[] = [];
   const conflicts: DuplicateVoteConflict[] = [];
+  const policy =
+    opts?.equivocationPolicy ??
+    (opts?.rejectEquivocation ? "disqualify_all" : "drop_duplicate");
+  const disqualified = new Set<string>();
+  const equivocationReject = (vote: ClassifiedVote, reason: string): ClassifiedVote => ({
+    ...vote,
+    disposition: "equivocation",
+    reason,
+    decisive: false,
+    verdict: undefined,
+    confidence: undefined,
+  });
 
   for (const vote of classified) {
     if (vote.disposition !== "valid") {
       rejected.push(vote);
       continue;
     }
+    if (disqualified.has(vote.slug)) {
+      rejected.push(equivocationReject(vote, `persona '${vote.slug}' is disqualified for equivocation`));
+      continue;
+    }
     const original = acceptedBySlug.get(vote.slug);
+    if (original && policy !== "drop_duplicate" && original.verdict !== vote.verdict) {
+      conflicts.push({
+        slug: vote.slug,
+        ...(original.arrivalId ? { originalArrivalId: original.arrivalId } : {}),
+        ...(vote.arrivalId ? { duplicateArrivalId: vote.arrivalId } : {}),
+        originalVerdict: original.verdict,
+        duplicateVerdict: vote.verdict,
+        originalConfidence: original.confidence,
+        duplicateConfidence: vote.confidence,
+        reason: `conflicting vote for persona '${vote.slug}' (equivocation)`,
+      });
+      if (policy === "disqualify_all") {
+        disqualified.add(vote.slug);
+        acceptedBySlug.delete(vote.slug);
+        const priorIndex = ballot.findIndex((v) => v.slug === vote.slug);
+        if (priorIndex !== -1) {
+          const [evicted] = ballot.splice(priorIndex, 1);
+          rejected.push(equivocationReject(evicted, "disqualified for conflicting votes (equivocation)"));
+        }
+      }
+      rejected.push(equivocationReject(vote, `conflicting vote for persona '${vote.slug}' (equivocation)`));
+      continue;
+    }
     if (original) {
       const isConflict =
         vote.verdict !== original.verdict || vote.confidence !== original.confidence;
@@ -1587,6 +1713,29 @@ export function evaluateQuorum(
     };
   }
 
+  const isExpired =
+    claimState === "expired" ||
+    opts?.ballotExpired === true ||
+    (opts?.maxBallotAgeMs != null &&
+      opts?.ballotAgeMs != null &&
+      opts.ballotAgeMs > opts.maxBallotAgeMs) ||
+    (opts?.ballotDeadlineMs != null && (opts.nowMs ?? Date.now()) > opts.ballotDeadlineMs);
+
+  if (isExpired) {
+    return {
+      action: "abort_expired",
+      quorum,
+      policyRevision,
+      decisiveCount: 0,
+      acceptedCount: 0,
+      dispositions: countDispositions(attempts),
+      reason: "ballot expired — council settlement aborted",
+      acceptedSlugs: [],
+      ballot: [],
+      conflicts: [],
+    };
+  }
+
   if (opts?.strictConfig && isInvalidQuorumConfig(quorumRaw)) {
     return {
       action: "abort_invalid_config",
@@ -1677,7 +1826,7 @@ export function evaluateQuorum(
     }
   }
 
-  const { ballot, rejected, conflicts } = buildBallot(attempts);
+  const { ballot, rejected, conflicts } = buildBallot(attempts, opts);
   const all = [...ballot, ...rejected];
   const dispositions = countDispositions(all);
   const decisive = ballot.filter((v) => v.decisive);
@@ -1714,6 +1863,8 @@ export function evaluateQuorum(
     dispositions.cancelled ? `${dispositions.cancelled} cancelled` : null,
     paused ? `${paused} paused` : null,
     dep ? `${dep} dependency_failure` : null,
+    dispositions.equivocation ? `${dispositions.equivocation} equivocation` : null,
+    dispositions.expired ? `${dispositions.expired} expired` : null,
   ].filter(Boolean);
 
   return {
@@ -1739,6 +1890,101 @@ export function shouldFallbackSolo(evaluation: QuorumEvaluation): boolean {
 /** True when council tally is authoritative for this settlement. */
 export function shouldUseCouncil(evaluation: QuorumEvaluation): boolean {
   return evaluation.action === "use_council";
+}
+
+/** True when council settlement aborted due to ballot or deadline expiration. */
+export function isExpiredQuorumEvaluation(evaluation: QuorumEvaluation): boolean {
+  return evaluation.action === "abort_expired";
+}
+
+/** True when vote attempt was classified or rejected as equivocation. */
+export function isEquivocatedVote(vote: ClassifiedVote): boolean {
+  return vote.disposition === "equivocation";
+}
+
+export interface SyntheticScenarioInput {
+  slug: string;
+  verdict?: Verdict | "error" | "timeout" | "delayed";
+  confidence?: number;
+  equivocateWith?: Verdict;
+  delayedByMs?: number;
+  maxAgeMs?: number;
+  httpStatus?: number;
+}
+
+/**
+ * Simulate a council voting scenario covering equivocation, delayed votes,
+ * and partial provider outages without making any live network or LLM calls.
+ */
+export function simulateCouncilScenario(
+  scenarios: SyntheticScenarioInput[],
+  quorumRaw: unknown = DEFAULT_COUNCIL_QUORUM,
+  opts?: QuorumEvaluationOptions,
+): QuorumEvaluation {
+  const attempts: ClassifiedVote[] = [];
+
+  for (const s of scenarios) {
+    if (s.verdict === "error") {
+      attempts.push(
+        classifyVoteAttempt({
+          slug: s.slug,
+          claimId: 42,
+          expectedClaimId: 42,
+          claimState: opts?.claimState ?? "active",
+          status: "http_error",
+          httpStatus: s.httpStatus ?? 503,
+        }),
+      );
+      continue;
+    }
+
+    if (s.verdict === "timeout") {
+      attempts.push(
+        classifyVoteAttempt({
+          slug: s.slug,
+          claimId: 42,
+          expectedClaimId: 42,
+          claimState: opts?.claimState ?? "active",
+          status: "timeout",
+        }),
+      );
+      continue;
+    }
+
+    const isDelayed =
+      s.verdict === "delayed" ||
+      (s.delayedByMs != null && s.maxAgeMs != null && s.delayedByMs > s.maxAgeMs);
+
+    const voteAttempt: VoteAttemptInput = {
+      slug: s.slug,
+      claimId: 42,
+      expectedClaimId: 42,
+      claimState: opts?.claimState ?? "active",
+      status: "ok",
+      verdict: s.verdict === "delayed" ? "CREATOR_WINS" : s.verdict ?? "CREATOR_WINS",
+      confidence: s.confidence ?? 80,
+      ageMs: s.delayedByMs,
+      maxAgeMs: s.maxAgeMs,
+      expired: isDelayed,
+    };
+    attempts.push(classifyVoteAttempt(voteAttempt));
+
+    if (s.equivocateWith) {
+      attempts.push(
+        classifyVoteAttempt({
+          slug: s.slug,
+          claimId: 42,
+          expectedClaimId: 42,
+          claimState: opts?.claimState ?? "active",
+          status: "ok",
+          verdict: s.equivocateWith,
+          confidence: s.confidence ?? 80,
+        }),
+      );
+    }
+  }
+
+  return evaluateQuorum(attempts, quorumRaw, opts);
 }
 
 /** Minimal shape of a claim as read from chain for joinability selection. */

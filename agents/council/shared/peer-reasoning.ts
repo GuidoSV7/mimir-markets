@@ -898,6 +898,44 @@ export interface BuyPeerReasoningArgs {
   fetchWithBudgetFn?: typeof fetchWithBudget;
   /** Optional clock override (for deterministic boundary tests). */
   now?: () => number;
+  /** Alias of `fetchWithBudgetFn` for fake transports / synthetic fault injection. */
+  fetchWithBudgetImpl?: typeof fetchWithBudget;
+  /** Injectable sleep function to avoid test latency. */
+  sleepFn?: (ms: number) => Promise<void>;
+  /** Max timeout in ms per peer read. */
+  timeoutMs?: number;
+  /** Callback on peer provider outage. */
+  onOutage?: (outage: PeerOutageReport) => void;
+  /** Detect and reject conflicting peer reasoning (equivocation) within one pass. */
+  rejectEquivocation?: boolean;
+}
+
+export interface PeerOutageReport {
+  sellerSlug: string;
+  status: "network_error" | "timeout" | "http_error";
+  httpStatus?: number;
+  message: string;
+}
+
+export interface PeerReasoningConflict {
+  sellerSlug: string;
+  reason: string;
+}
+
+export interface PeerReasoningOutcome {
+  reads: PeerReasoningRead[];
+  outages: PeerOutageReport[];
+  conflicts: PeerReasoningConflict[];
+  remainingUnits: bigint;
+  totalPaidUnits: bigint;
+}
+
+interface PeerReasoningPass {
+  outcomes: PeerReadOutcome[];
+  outages: PeerOutageReport[];
+  conflicts: PeerReasoningConflict[];
+  remainingUnits: bigint;
+  totalPaidUnits: bigint;
 }
 
 /** Substantive peer reads only; see `buyPeerReasoningOutcomes` for deadline abstentions. */
@@ -913,13 +951,52 @@ export async function buyPeerReasoning(args: BuyPeerReasoningArgs): Promise<Peer
 export async function buyPeerReasoningOutcomes(
   args: BuyPeerReasoningArgs,
 ): Promise<PeerReadOutcome[]> {
-  if (args.readsPerPersona <= 0) return [];
+  return (await runPeerReasoningPass(args)).outcomes;
+}
+
+/**
+ * Execute paid peer reads with detailed outcome reporting, including partial
+ * provider outages and equivocation detection.
+ */
+export async function buyPeerReasoningDetailed(
+  args: BuyPeerReasoningArgs,
+): Promise<PeerReasoningOutcome> {
+  const pass = await runPeerReasoningPass(args);
+  return {
+    reads: substantivePeerReads(pass.outcomes),
+    outages: pass.outages,
+    conflicts: pass.conflicts,
+    remainingUnits: pass.remainingUnits,
+    totalPaidUnits: pass.totalPaidUnits,
+  };
+}
+
+async function runPeerReasoningPass(args: BuyPeerReasoningArgs): Promise<PeerReasoningPass> {
+  const capUnits = usdcToUnits(args.capUsdc);
+  const empty: PeerReasoningPass = {
+    outcomes: [],
+    outages: [],
+    conflicts: [],
+    remainingUnits: capUnits,
+    totalPaidUnits: 0n,
+  };
+  if (args.readsPerPersona <= 0) return empty;
 
   const payer = args.payer !== undefined ? args.payer : payingWalletForPersona(args.buyer);
-  if (!payer) return [];
+  if (!payer) return empty;
 
   const policyRevision = args.policyRevision ?? PEER_REASONING_POLICY_REVISION;
-  const fetchFn = args.fetchWithBudgetFn ?? fetchWithBudget;
+  const fetchFn = args.fetchWithBudgetFn ?? args.fetchWithBudgetImpl ?? fetchWithBudget;
+  const sleep =
+    args.sleepFn ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const outages: PeerOutageReport[] = [];
+  const conflicts: PeerReasoningConflict[] = [];
+  const seenSellerReasoning = new Map<string, string>();
+  let totalPaidUnits = 0n;
+  const reportOutage = (outage: PeerOutageReport) => {
+    outages.push(outage);
+    args.onOutage?.(outage);
+  };
   const nowFn = args.now ?? Date.now;
   const buyerSlug = normalizeSlug(args.buyer.slug);
   const expectedRevision =
@@ -930,7 +1007,7 @@ export async function buyPeerReasoningOutcomes(
       `invalid claimRevision '${String(args.claimRevision)}'`,
     );
   }
-  let remainingUnits = usdcToUnits(args.capUsdc);
+  let remainingUnits = capUnits;
   const sellers = selectPeerSellers(
     args.buyer,
     args.activePersonas,
@@ -979,11 +1056,33 @@ export async function buyPeerReasoningOutcomes(
     try {
       // Trace header on the same request as the payment: a peer's paid read and
       // the persona's decision cycle are one trace. Inert to the x402 proof.
-      const result = await fetchFn(url, payer, remainingUnits, {
+      let fetchPromise = fetchFn(url, payer, remainingUnits, {
         method: "GET",
         headers: { accept: "application/json", ...outboundTraceHeaders() },
       });
-      if (!result.response.ok) continue;
+      if (args.timeoutMs != null && args.timeoutMs > 0) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error(`peer read timeout after ${args.timeoutMs}ms`)),
+            args.timeoutMs,
+          );
+        });
+        fetchPromise = Promise.race([fetchPromise, timeoutPromise]).finally(() => {
+          clearTimeout(timer);
+        });
+      }
+      const result = await fetchPromise;
+      if (!result.response.ok) {
+        const status = result.response.status;
+        reportOutage({
+          sellerSlug: seller.slug,
+          status: "http_error",
+          httpStatus: status,
+          message: `peer reasoning endpoint HTTP ${status}`,
+        });
+        continue;
+      }
 
       const body = (await result.response.json()) as ReasoningResponse;
       const reasoning = String(body.reasoning ?? "").trim();
@@ -1035,6 +1134,18 @@ export async function buyPeerReasoningOutcomes(
         }
       }
 
+      if (args.rejectEquivocation) {
+        const prior = seenSellerReasoning.get(sellerSlug);
+        if (prior !== undefined && prior !== reasoning) {
+          conflicts.push({
+            sellerSlug,
+            reason: `conflicting reasoning detected for seller '${sellerSlug}'`,
+          });
+          continue;
+        }
+      }
+      seenSellerReasoning.set(sellerSlug, reasoning);
+
       const readEntry: PeerReasoningRead = {
         sellerSlug,
         sellerName: body.persona?.name ?? seller.displayName,
@@ -1054,16 +1165,20 @@ export async function buyPeerReasoningOutcomes(
 
       if (result.payment) {
         remainingUnits -= result.payment.priceUnits;
+        totalPaidUnits += result.payment.priceUnits;
       }
     } catch (err) {
-      console.warn(
-        `[council:${args.buyer.slug}] peer read failed from ${seller.slug}:`,
-        err instanceof Error ? err.message : err,
-      );
+      const message = err instanceof Error ? err.message : String(err);
+      reportOutage({
+        sellerSlug: seller.slug,
+        status: /timeout|timed out/i.test(message) ? "timeout" : "network_error",
+        message,
+      });
+      console.warn(`[council:${args.buyer.slug}] peer read failed from ${seller.slug}:`, message);
     }
 
     if (args.delayMs > 0) {
-      await new Promise((resolve) => setTimeout(resolve, args.delayMs));
+      await sleep(args.delayMs);
     }
   }
 
@@ -1101,11 +1216,98 @@ export async function buyPeerReasoningOutcomes(
     args.onCommitment?.(commitment);
   }
 
-  if (nowFn() < deadlineAt) return reads;
+  const pass = (outcomes: PeerReadOutcome[]): PeerReasoningPass => ({
+    outcomes,
+    outages,
+    conflicts,
+    remainingUnits,
+    totalPaidUnits,
+  });
+  if (nowFn() < deadlineAt) return pass(reads);
   const answered = new Set(reads.map((r) => r.sellerSlug));
   const abstentions: PeerDeadlineAbstention[] = sellers
     .map((seller) => normalizeSlug(seller.slug))
     .filter((slug) => eligibleSet.has(slug) && !answered.has(slug))
     .map((slug) => ({ kind: "deadline_abstention", sellerSlug: slug, reason: "deadline_exceeded" }));
-  return [...reads, ...abstentions];
+  return pass([...reads, ...abstentions]);
+}
+
+export interface SyntheticPeerScenario {
+  sellerSlug: string;
+  sellerName?: string;
+  reasoning?: string;
+  status?: "ok" | "timeout" | "503" | "500" | "network_error";
+  pricePaidUnits?: string;
+}
+
+/**
+ * Simulate synthetic peer reasoning reads with fake transport to cover partial
+ * provider outages and delayed/equivocating peers without live LLM calls.
+ */
+export async function simulatePeerReasoningScenario(args: {
+  buyer: PersonaSpec;
+  activePersonas: PersonaSpec[];
+  claimId: number;
+  scenarios: Record<string, SyntheticPeerScenario>;
+  readsPerPersona?: number;
+  capUsdc?: number;
+  rejectEquivocation?: boolean;
+}): Promise<PeerReasoningOutcome> {
+  const fakePayer: PayingWallet = {
+    address: "GBMGZBFKUNOS7JWPRPF5IMZR27DCR6BEP6SQVFV2I354UPY35FZTIR2Y",
+    newClient: () => ({} as any),
+  };
+
+  const fakeFetchWithBudget: typeof fetchWithBudget = async (url) => {
+    const urlObj = new URL(url);
+    const personaSlug = urlObj.searchParams.get("persona") ?? "";
+    const scenario = args.scenarios[personaSlug];
+
+    if (!scenario || scenario.status === "network_error") {
+      throw new Error(`Connection reset by peer: ${personaSlug}`);
+    }
+    if (scenario.status === "timeout") {
+      throw new Error(`Timeout waiting for provider: ${personaSlug}`);
+    }
+    if (scenario.status === "503" || scenario.status === "500") {
+      const code = scenario.status === "503" ? 503 : 500;
+      return {
+        response: new Response("Provider unavailable", { status: code }),
+        payment: null,
+      };
+    }
+
+    const priceUnits = BigInt(scenario.pricePaidUnits ?? "10000");
+    const body = {
+      reasoning: scenario.reasoning ?? `Synthetic reasoning from ${personaSlug}`,
+      persona: {
+        slug: scenario.sellerSlug,
+        name: scenario.sellerName ?? scenario.sellerSlug,
+      },
+    };
+
+    return {
+      response: new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+      payment: {
+        priceUnits,
+        txHash: "fake_tx_hash",
+      },
+    };
+  };
+
+  return buyPeerReasoningDetailed({
+    buyer: args.buyer,
+    activePersonas: args.activePersonas,
+    claimId: args.claimId,
+    baseUrl: "http://localhost:3000",
+    readsPerPersona: args.readsPerPersona ?? 3,
+    capUsdc: args.capUsdc ?? 0.05,
+    delayMs: 0,
+    payer: fakePayer,
+    fetchWithBudgetImpl: fakeFetchWithBudget,
+    rejectEquivocation: args.rejectEquivocation,
+  });
 }
