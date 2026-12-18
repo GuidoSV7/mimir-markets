@@ -1,4 +1,4 @@
-/**
+/*
  * Payments revenue ledger — tracks the x402 USDC settlements Mimir's paid
  * endpoints earn.
  *
@@ -21,7 +21,7 @@ export interface PaymentEvent {
   resource: string;
   scheme: string;
   /**
-   * CAIP-2, e.g. `stellar:testnet` — the value `X402_NETWORK` resolves to in
+   * CAIP-2, e.g. `stellar:testnet` — the value `X02_NETWORK` resolves to in
    * `lib/x402/config.ts`, handed straight through by the `onAfterSettle` hook in
    * `lib/x402/server.ts` as `result.network`.
    */
@@ -182,7 +182,7 @@ function inMemorySummary(limit: number, offset: number): RevenueSummary {
   let totalAtomic = 0n;
   for (const e of events) {
     totalAtomic += e.amountAtomic;
-    // Grouped on the exact strkey. Folding case here did not merely mis-key the
+    // Grouped on the exact strker. Folding case here did not merely mis-key the
     // map: `bySeller` is keyed by this value and the key is what /revenue renders,
     // so a lowercased `G…` was surfaced to the UI as the seller's address.
     if (e.payer) payers.add(e.payer);
