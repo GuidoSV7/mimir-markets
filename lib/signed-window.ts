@@ -89,6 +89,10 @@ export function validateReviewRevision(
 /**
  * Validate the nonce shape, that `expiresAt` is in (now, now + max TTL], and
  * optionally that `expectedRevision` is not stale.
+ *
+ * Nonce whitespace is normalized for compatibility; timestamps must already be
+ * safe-integer millisecond numbers. Arrays are refused rather than selecting a
+ * value from a repeated parameter list.
  */
 export function validateSignedWindow(
   rawNonce: unknown,
@@ -103,6 +107,9 @@ export function validateSignedWindow(
   const now = options.now ?? Date.now();
   const currentRevision = options.currentRevision ?? maybeCurrentRevision;
 
+  if (Array.isArray(rawNonce)) {
+    return { ok: false, code: "invalid_request", message: "nonce must be provided exactly once", field: "nonce" };
+  }
   const nonce = typeof rawNonce === "string" ? rawNonce.trim() : "";
   if (!NONCE_PATTERN.test(nonce)) {
     return {
@@ -111,6 +118,9 @@ export function validateSignedWindow(
       message: "nonce must be 16-128 characters of [A-Za-z0-9_-]",
       field: "nonce",
     };
+  }
+  if (Array.isArray(rawExpiresAt)) {
+    return { ok: false, code: "invalid_request", message: "expiresAt must be provided exactly once", field: "expiresAt" };
   }
   const expiresAt = typeof rawExpiresAt === "number" ? rawExpiresAt : Number.NaN;
   if (!Number.isSafeInteger(expiresAt) || expiresAt <= now) {

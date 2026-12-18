@@ -6,16 +6,8 @@
  * not a user-facing API, so every handler is gated on the `internal_worker` tier
  * and the shared `CRON_SECRET` — the same pattern as the cron routes. An unset
  * `CRON_SECRET` refuses rather than waving callers through.
- *
- * Cancellation is scoped to exactly one proposal per request: the transition is
- * authorised for the named `proposalId` only, and never widens to other
- * proposals or to delegated spending grants.
- *
- * Review mutations support authenticated signed request windows (`nonce`, `expiresAt`)
- * and optimistic concurrency control through `expectedRevision`. When an expected
- * revision is provided and the proposal review state is stale (the current review
- * revision is newer than expected), the mutation is rejected with a typed HTTP 409
- * conflict (`apiError("conflict", ...)`), leaving the newer review decision unchanged.
+ * GET query parameters must be single-valued; repeated keys are rejected instead
+ * of silently selecting one occurrence.
  */
 
 import { NextRequest, NextResponse } from "next/server";
@@ -84,6 +76,10 @@ async function requireAuth(request: NextRequest): Promise<NextResponse | null> {
   const nonce = request.headers.get("x-mimir-nonce") ?? request.headers.get("x-nonce");
   const expiresAtHeader = request.headers.get("x-mimir-expires-at") ?? request.headers.get("x-expires-at");
   const url = new URL(request.url);
+  // A repeated window parameter must not silently pick one occurrence.
+  if (["nonce", "expiresAt", "expires_at"].some((key) => url.searchParams.getAll(key).length > 1)) {
+    return errorResponse("Duplicate query parameters are not allowed", 400);
+  }
   const nonceParam = url.searchParams.get("nonce");
   const expiresAtParam = url.searchParams.get("expiresAt") ?? url.searchParams.get("expires_at");
 
@@ -140,11 +136,16 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
   const denied = await requireAuth(request);
   if (denied) return denied;
 
+  const { searchParams } = new URL(request.url);
+  const queryKeys = new Set(searchParams.keys());
+  if ([...queryKeys].some((key) => searchParams.getAll(key).length > 1)) {
+    return errorResponse("Duplicate query parameters are not allowed", 400);
+  }
+
   if (!isDbConfigured()) {
     return errorResponse("Database not configured", 503);
   }
 
-  const { searchParams } = new URL(request.url);
   const exportType = searchParams.get("export");
   const isTriage =
     exportType === "triage" ||
