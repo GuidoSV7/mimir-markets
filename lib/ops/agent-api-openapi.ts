@@ -716,6 +716,7 @@ export function buildAgentErrorExamples(): PublishedResponseExample[] {
     unsupported_version: `unsupported version; only ${AGENT_API_VERSION} is served`,
     payload_too_large: `payload exceeds ${MAX_SIGNED_REQUEST_PAYLOAD_BYTES} bytes`,
     idempotency_conflict: "idempotency key was already used with a different body",
+    invalid_cursor: "cursor does not match this query; restart pagination from the first page",
     unauthenticated: "API key revoked",
     nonce_reused: "signed agent envelope was already used; generate a fresh nonce",
     request_expired: "signed timestamp outside allowed window",
