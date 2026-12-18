@@ -29,6 +29,11 @@ export const dynamic = "force-dynamic";
 
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
+import { REASONING_TRACKS } from "@/lib/research/categories";
+import { AGENT_ID_PATTERN } from "@/lib/agents/registry";
+
+
+const MAX_FILTER_LENGTH = 128;
 
 interface FeedItem {
   eventId: string;
@@ -63,6 +68,46 @@ function parseLimit(raw: string | null): number {
   const n = Number(raw);
   if (!Number.isInteger(n) || n < 1) return DEFAULT_LIMIT;
   return Math.min(n, MAX_LIMIT);
+export interface ReasoningFilters {
+  track?: string;
+  agentId?: string;
+  stage?: string;
+}
+
+export type ReasoningFiltersParseResult =
+  | { ok: true; filters: ReasoningFilters }
+  | { ok: false; field: "track" | "agent" };
+
+/**
+ * Validate the `track`, `agent` and `stage` query parameters for the
+ * reasoning feed. Returns the normalized filters or the offending field.
+ */
+export function parseReasoningFilters(searchParams: URLSearchParams): ReasoningFiltersParseResult {
+  const trackParam = searchParams.get("track")?.trim();
+  if (trackParam) {
+    if (trackParam.length > MAX_FILTER_LENGTH || !REASONING_TRACKS.includes(trackParam)) {
+      return { ok: false, field: "track" };
+    }
+  }
+
+  const agentParam = searchParams.get("agent")?.trim();
+  if (agentParam) {
+    if (agentParam.length > MAX_FILTER_LENGTH || !AGENT_ID_PATTERN.test(agentParam)) {
+      return { ok: false, field: "agent" };
+    }
+  }
+
+  const stageParam = searchParams.get("stage")?.trim();
+  const stage = stageParam && isReasoningStage(stageParam) ? stageParam : undefined;
+
+  return {
+    ok: true,
+    filters: {
+      track: trackParam || undefined,
+      agentId: agentParam || undefined,
+      stage,
+    },
+  };
 }
 
 function parseEvidence(json: string): EvidenceRef[] {
@@ -84,6 +129,11 @@ function notFound(): NextResponse {
     status: error.status,
     headers: error.headers,
   });
+function invalidRequest(field: string): NextResponse {
+  return NextResponse.json(
+    { error: "invalid_request", field },
+    { status: 400 },
+  );
 }
 
 export async function GET(
@@ -97,10 +147,11 @@ export async function GET(
   }
 
   const { searchParams } = req.nextUrl;
-  const track = searchParams.get("track")?.trim() || undefined;
-  const agentId = searchParams.get("agent")?.trim() || undefined;
-  const stageParam = searchParams.get("stage")?.trim();
-  const stage = stageParam && isReasoningStage(stageParam) ? stageParam : undefined;
+  const parsed = parseReasoningFilters(searchParams);
+  if (!parsed.ok) {
+    return invalidRequest(parsed.field);
+  }
+  const { track, agentId, stage } = parsed.filters;
 
   const limit = parseLimit(searchParams.get("limit"));
   const beforeRaw = searchParams.get("before");
