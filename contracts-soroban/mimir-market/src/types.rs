@@ -384,6 +384,10 @@ pub struct Claim {
     pub context_hash: BytesN<32>,
     pub market: MarketConfig,
     pub fees: FeeSnapshot,
+    /// Monotonic revision of this claim's stored state. Creation starts at 1
+    /// and every successful lifecycle mutation increments it, so a reviewer can
+    /// pin an expected revision before submitting a guarded change.
+    pub revision: u32,
 }
 
 /// Canonical export of the fields that define what a claim asks.

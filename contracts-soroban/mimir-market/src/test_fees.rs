@@ -179,21 +179,24 @@ fn a_stale_queued_policy_is_rejected_without_mutating_policy_or_balances() {
     let claim_id = f.client().create_claim(&creator, &f.params(10 * USDC));
     f.client().challenge_claim(&challenger, &claim_id, &(10 * USDC), &None);
 
-    // This queue was approved against revision zero.
+    // This queue was approved against the active revision.
     f.client()
         .queue_fee_policy(&200, &0, &Some(f.platform.clone()));
 
     // Model another already-approved transition becoming active before the
     // old queued entry executes.
-    crate::storage::set_fee_policy(
-        &f.env,
-        &FeePolicy {
-            platform_fee_bps: 100,
-            agent_owner_fee_bps: 0,
-            platform_recipient: Some(f.platform.clone()),
-            revision: 1,
-        },
-    );
+    f.env.as_contract(&f.contract_id, || {
+        let active = crate::storage::fee_policy_revision(&f.env).unwrap();
+        crate::storage::set_fee_policy(
+            &f.env,
+            &FeePolicy {
+                platform_fee_bps: 100,
+                agent_owner_fee_bps: 0,
+                platform_recipient: Some(f.platform.clone()),
+                revision: active + 1,
+            },
+        );
+    });
     f.advance_by(FEE_TIMELOCK_SECONDS);
 
     let policy_before = f.client().get_fee_policy();

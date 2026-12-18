@@ -59,6 +59,8 @@ pub enum DataKey {
     Verdict(u64),
     /// Pull-payment fallback for failed payout pushes.
     Withdrawable(Address),
+    /// Lifetime fees already pulled by one recipient (monotonic).
+    ClaimedFees(Address),
     /// Accrued platform fees per recipient.
     AccruedPlatform(Address),
     /// Accrued agent owner fees per recipient.
@@ -587,6 +589,23 @@ pub fn add_accrued_fees(env: &Env, who: &Address, delta: i128) {
 
 pub fn clear_accrued_fees(env: &Env, who: &Address) {
     set_address_i128(env, DataKey::Accrued(who.clone()), 0);
+}
+
+/// Lifetime fees credited to `who`. Same value as [`accrued_fees`], named for
+/// the fee-ledger readers that report accrued/claimed/outstanding together.
+pub fn get_accrued_fees(env: &Env, who: &Address) -> i128 {
+    accrued_fees(env, who)
+}
+
+/// Lifetime fees `who` has already pulled.
+pub fn get_claimed_fees(env: &Env, who: &Address) -> i128 {
+    address_i128(env, DataKey::ClaimedFees(who.clone()))
+}
+
+pub fn add_claimed_fees(env: &Env, who: &Address, delta: i128) {
+    let key = DataKey::ClaimedFees(who.clone());
+    let next = address_i128(env, key.clone()) + delta;
+    set_address_i128(env, key, next);
 }
 
 pub fn accrued_class_fees(env: &Env, who: &Address, class: FeeRecipientClass) -> i128 {

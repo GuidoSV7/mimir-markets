@@ -124,6 +124,7 @@ pub fn create_claim(env: &Env, creator: Address, params: CreateParams) -> Result
             invite_key_hash,
         },
         fees: snapshot.clone(),
+        revision: 1,
     };
 
     let category = claim.category.clone();
@@ -279,6 +280,7 @@ pub fn challenge_claim(
     claim.total_challenger_stake = next_total_challenger_stake;
     claim.challenger_count = next_challenger_count;
     claim.state = ClaimState::Active;
+    claim.revision = claim.revision.checked_add(1).ok_or(Error::Overflow)?;
     util::assert_claim_conservation(&claim)?;
     storage::set_claim(env, claim_id, &claim);
     claim_history::record(
@@ -347,6 +349,10 @@ pub fn transition_deadline(env: &Env, claim_id: u64) -> Result<(), Error> {
     if env.ledger().timestamp() < claim.deadline {
         return Err(Error::Timelocked);
     }
+    util::assert_claim_conservation(&claim)?;
+    if escrow::balance(env, &storage::usdc(env)?) < claim.creator_stake {
+        return Err(Error::RefundNotEscrowed);
+    }
 
     events::DeadlineReached {
         id: claim_id,
@@ -357,6 +363,7 @@ pub fn transition_deadline(env: &Env, claim_id: u64) -> Result<(), Error> {
     .publish(env);
 
     claim.state = ClaimState::Cancelled;
+    claim.revision = claim.revision.checked_add(1).ok_or(Error::Overflow)?;
     let creator = claim.creator.clone();
     let refund = claim.creator_stake;
     
@@ -462,6 +469,7 @@ pub fn cancel_claim(env: &Env, claim_id: u64) -> Result<(), Error> {
     }
 
     claim.state = ClaimState::Cancelled;
+    claim.revision = claim.revision.checked_add(1).ok_or(Error::Overflow)?;
     let creator = claim.creator.clone();
     util::assert_claim_conservation(&claim)?;
     storage::set_claim(env, claim_id, &claim);

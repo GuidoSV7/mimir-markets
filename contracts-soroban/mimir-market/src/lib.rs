@@ -70,6 +70,7 @@ mod test_creator_index;
 mod test_payout_preview_completeness;
 #[cfg(test)]
 mod test_statement;
+#[cfg(test)]
 mod test_settlement_verifier;
 #[cfg(test)]
 mod test_claim_history;

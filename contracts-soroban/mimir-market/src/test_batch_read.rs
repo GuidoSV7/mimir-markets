@@ -53,6 +53,56 @@ fn sdk_addrs(f: &Fixture, addrs: &[soroban_sdk::Address]) -> Vec<soroban_sdk::Ad
     v
 }
 
+// ── limits ────────────────────────────────────────────────────────────────────
+
+#[test]
+fn contract_limits_expose_max_batch_size_and_version() {
+    let f = Fixture::new(0, 0);
+    let limits = f.client().get_contract_limits();
+
+    assert_eq!(
+        limits.max_batch_size, MAX_BATCH_SIZE,
+        "reported batch limit must match the enforced constant"
+    );
+    assert!(limits.version >= 1, "response must carry a schema version");
+}
+
+#[test]
+fn contract_limits_match_enforced_batch_boundary() {
+    // The advertised limit must be exactly the boundary the contract enforces:
+    // a batch of `max_batch_size` is accepted, one more is rejected.
+    let f = Fixture::new(0, 0);
+    let limits = f.client().get_contract_limits();
+
+    let claim_ids = create_claims(&f, limits.max_batch_size);
+    let ok = f.client().try_get_claims_batch(&sdk_ids(&f, &claim_ids));
+    assert!(ok.is_ok(), "advertised max batch size must be accepted");
+
+    let mut over = claim_ids.clone();
+    over.push(999_999);
+    let rejected = f.client().try_get_claims_batch(&sdk_ids(&f, &over));
+    let inner = rejected
+        .expect_err("one past advertised limit must fail")
+        .unwrap_or_else(|e| panic!("expected contract error: {:?}", e));
+    assert_eq!(inner, Error::BatchTooLarge);
+}
+
+#[test]
+fn contract_limits_is_read_only() {
+    let f = Fixture::new(0, 0);
+    let claim_ids = create_claims(&f, 2);
+    let balance_before = f.escrow_balance();
+
+    let _ = f.client().get_contract_limits();
+
+    assert_eq!(
+        balance_before,
+        f.escrow_balance(),
+        "reading limits must not touch escrow"
+    );
+    let _ = f.client().get_claim(&claim_ids[0]);
+}
+
 // ── positive ──────────────────────────────────────────────────────────────────
 
 #[test]

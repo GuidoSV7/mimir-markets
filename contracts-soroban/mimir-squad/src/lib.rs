@@ -17,7 +17,7 @@ mod types;
 
 pub mod contract;
 
-pub use contract::{MimirSquad, MimirSquadRoles, MimirSquadClient};
+pub use contract::{MimirSquad, MimirSquadClient};
 pub use types::*;
 
 #[cfg(test)]
@@ -50,4 +50,9 @@ mod test_oracle;
 mod test_preview_parity;
 #[cfg(test)]
 mod test_transition_deadline;
+#[cfg(test)]
 mod test_limits;
+#[cfg(test)]
+mod test_batch_read;
+#[cfg(test)]
+mod test_entitlements;

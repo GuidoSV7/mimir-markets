@@ -26,7 +26,8 @@ use crate::fees;
 use crate::storage;
 use crate::claim_history;
 use crate::types::{
-    Challenger, Claim, ClaimState, Error, PayoutQuote, ResolutionExpirationPolicy,
+    Challenger, Claim, ClaimPreflight, ClaimState, Error, PayoutQuote, PreflightReason,
+    ResolutionExpirationPolicy,
     TransitionKind, Verdict, WinnerSide, CHALLENGE_LOCK_SECONDS, MAX_CONFIDENCE, ORACLE_TIMELOCK_SECONDS,
     RESOLUTION_EXPIRY_SECONDS, VERDICT_VERSION_V1,
 };
@@ -185,6 +186,7 @@ pub fn resolve_claim_versioned(
     util::validate_resolution_summary(&claim, &summary)?;
 
     claim.state = ClaimState::Resolved;
+    claim.revision = claim.revision.checked_add(1).ok_or(Error::Overflow)?;
     claim.winner_side = winner_side;
     claim.resolution_summary = summary.clone();
     claim.confidence = confidence;
@@ -522,6 +524,7 @@ pub fn claim_fees(env: &Env, who: Address) -> Result<i128, Error> {
     }
     let (plat_part, owner_part) = storage::clear_accrued_class_fees(env, &who);
     storage::clear_accrued_fees(env, &who); // effects before interaction
+    storage::add_claimed_fees(env, &who, amount);
     storage::add_lifetime_fees_claimed(env, amount);
 
     let unclassed = (amount - (plat_part + owner_part)).max(0);
