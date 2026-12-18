@@ -1,4 +1,4 @@
-/**
+/*
  * Prompt-injection defense for the settlement agents.
  *
  * Claim fields (question, positions, settlement rule, resolution URL …) come
