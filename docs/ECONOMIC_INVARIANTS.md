@@ -238,3 +238,4 @@ Soroban host rejects a call that re-enters a contract already on the call stack,
 the EVM `nonReentrant` modifier has no counterpart to port. The ordering discipline it protected
 (state written before an external transfer) is kept anyway, because it is also what
 makes the pull paths correct.
+  claim order, an exactly dividing pool leaves none
