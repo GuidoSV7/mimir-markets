@@ -123,6 +123,7 @@ export default function PortfolioPerformancePanel({
             label={t("portfolioPerformanceChartLabel")}
             emptyMessage={t("portfolioPerformanceEmpty")}
             invalidMessage={t("portfolioPerformanceInvalid")}
+            statementManifest={data.manifest}
           />
         </>
       ) : null}
