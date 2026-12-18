@@ -162,6 +162,10 @@ export interface VoteAttemptInput {
   claimRevision?: number | string;
   /** Claim revision expected at the settlement boundary, when revision binding is active. */
   expectedClaimRevision?: number | string;
+  /** Statement digest of the claim when reasoning/vote was generated. */
+  statementDigest?: string;
+  /** Expected statement digest; mismatch classifies attempt as stale. */
+  expectedStatementDigest?: string;
   /** Optional set of eligible persona slugs allowed to vote on this claim. */
   eligibleVoteSet?: readonly string[];
   /** Epoch ms when the vote was originally recorded, when known. */
@@ -684,6 +688,22 @@ export function classifyVoteAttempt(input: VoteAttemptInput): ClassifiedVote {
         input,
       );
     }
+  }
+
+  if (
+    input.expectedStatementDigest &&
+    input.statementDigest &&
+    input.statementDigest !== input.expectedStatementDigest
+  ) {
+    return attachVoteMetadata(
+      {
+        slug,
+        disposition: "stale",
+        reason: "claim statement digest mismatch (statement wording or source commitment changed)",
+        decisive: false,
+      },
+      input,
+    );
   }
 
   if (input.eligibleVoteSet !== undefined) {

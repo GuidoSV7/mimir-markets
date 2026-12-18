@@ -33,6 +33,7 @@ import {
   type CouncilBallotCommitment,
 } from "../../../lib/council/quorum";
 import { usdcToUnits } from "../../../lib/usdc";
+import { sha256Hex } from "../../../lib/content-hash";
 import {
   type PersonaSpec,
   personaSecretEnv,
@@ -53,6 +54,146 @@ export {
 // Literal, not an alias: quorum -> independence -> peer-reasoning is a load cycle,
 // so reading the quorum binding at module top level throws. The type pins equality.
 export const PEER_REASONING_COMMITMENT_VERSION: typeof COUNCIL_BALLOT_COMMITMENT_VERSION = 1;
+
+export interface ClaimStatementInput {
+  question?: string;
+  creatorPosition?: string;
+  creator_position?: string;
+  sideA?: string;
+  counterPosition?: string;
+  counter_position?: string;
+  opponent_position?: string;
+  sideB?: string;
+  resolutionUrl?: string;
+  resolution_url?: string;
+  settlementRule?: string;
+  settlement_rule?: string;
+  contextHash?: string;
+  context_hash?: string;
+}
+
+/**
+ * Computes a deterministic SHA-256 digest over a claim's statement wording
+ * (question, creator position, counter position) and source commitment
+ * (resolution URL, settlement rule, context hash).
+ *
+ * Any change to wording or source commitment produces a different digest,
+ * invalidating cached peer reasoning while preserving entries for unrelated claims.
+ */
+export function claimStatementDigest(claim: ClaimStatementInput): string {
+  const question = (claim.question ?? "").trim();
+  const creatorPos = (claim.creatorPosition ?? claim.creator_position ?? claim.sideA ?? "").trim();
+  const counterPos = (claim.counterPosition ?? claim.counter_position ?? claim.opponent_position ?? claim.sideB ?? "").trim();
+  const sourceUrl = (claim.resolutionUrl ?? claim.resolution_url ?? "").trim();
+  const rule = (claim.settlementRule ?? claim.settlement_rule ?? "").trim();
+  const ctxHash = (claim.contextHash ?? claim.context_hash ?? "").trim().toLowerCase();
+
+  const payload = [
+    `question:${question}`,
+    `creator:${creatorPos}`,
+    `counter:${counterPos}`,
+    `source:${sourceUrl}`,
+    `rule:${rule}`,
+    `context:${ctxHash}`,
+  ].join("\n");
+
+  return sha256Hex(payload);
+}
+
+/** Upper bound on cached peer reasoning entries so memory stays bounded. */
+export const PEER_REASONING_CACHE_MAX_ENTRIES = 500;
+
+export interface PersistedPeerReasoning {
+  claimId: number;
+  buyerSlug: string;
+  statementDigest: string;
+  reads: PeerReasoningRead[];
+  cachedAt: number;
+}
+
+const persistentPeerReasoningCache = new Map<string, PersistedPeerReasoning>();
+
+export function peerReasoningCacheKey(
+  claimId: number,
+  buyerSlug: string,
+  statementDigest?: string,
+): string {
+  return statementDigest ? `${claimId}:${buyerSlug}:${statementDigest}` : `${claimId}:${buyerSlug}`;
+}
+
+export function getCachedPeerReasoning(
+  claimId: number,
+  buyerSlug: string,
+  statementDigest?: string,
+): PeerReasoningRead[] | null {
+  if (statementDigest) {
+    const key = peerReasoningCacheKey(claimId, buyerSlug, statementDigest);
+    const hit = persistentPeerReasoningCache.get(key);
+    if (hit) return hit.reads;
+    return null;
+  }
+  for (const [, value] of persistentPeerReasoningCache) {
+    if (value.claimId === claimId && value.buyerSlug === buyerSlug) {
+      return value.reads;
+    }
+  }
+  return null;
+}
+
+export function setCachedPeerReasoning(
+  claimId: number,
+  buyerSlug: string,
+  reads: PeerReasoningRead[],
+  statementDigest = "",
+  nowMs = Date.now(),
+): void {
+  // Clear any existing entries for this claimId and buyerSlug so old digests are replaced
+  for (const [key, value] of persistentPeerReasoningCache) {
+    if (value.claimId === claimId && value.buyerSlug === buyerSlug) {
+      persistentPeerReasoningCache.delete(key);
+    }
+  }
+
+  const key = peerReasoningCacheKey(claimId, buyerSlug, statementDigest);
+  persistentPeerReasoningCache.set(key, {
+    claimId,
+    buyerSlug,
+    statementDigest,
+    reads,
+    cachedAt: nowMs,
+  });
+  while (persistentPeerReasoningCache.size > PEER_REASONING_CACHE_MAX_ENTRIES) {
+    const oldest = persistentPeerReasoningCache.keys().next().value;
+    if (oldest === undefined) break;
+    persistentPeerReasoningCache.delete(oldest);
+  }
+}
+
+export function clearPeerReasoningCache(): void {
+  persistentPeerReasoningCache.clear();
+}
+
+export function peerReasoningCacheSize(): number {
+  return persistentPeerReasoningCache.size;
+}
+
+export function prunePeerReasoningCache(joinableClaimIds: ReadonlySet<number>): void {
+  for (const [key, value] of persistentPeerReasoningCache) {
+    if (!joinableClaimIds.has(value.claimId)) {
+      persistentPeerReasoningCache.delete(key);
+    }
+  }
+}
+
+export function invalidatePeerReasoning(claimId: number, statementDigest?: string): void {
+  for (const [key, value] of persistentPeerReasoningCache) {
+    if (value.claimId === claimId) {
+      if (!statementDigest || value.statementDigest === statementDigest) {
+        persistentPeerReasoningCache.delete(key);
+      }
+    }
+  }
+}
 
 export interface PeerReasoningRead {
   sellerSlug: string;
@@ -910,6 +1051,12 @@ export interface BuyPeerReasoningArgs {
   onOutage?: (outage: PeerOutageReport) => void;
   /** Detect and reject conflicting peer reasoning (equivocation) within one pass. */
   rejectEquivocation?: boolean;
+  /** Statement digest to bind peer reasoning cache entries to. */
+  statementDigest?: string;
+  /** Claim statement input used to derive statement digest if not explicitly provided. */
+  claim?: ClaimStatementInput;
+  /** Whether to bypass the local cache check (defaults to false). */
+  skipCache?: boolean;
 }
 
 export interface PeerOutageReport {
@@ -984,6 +1131,22 @@ async function runPeerReasoningPass(args: BuyPeerReasoningArgs): Promise<PeerRea
   };
   if (args.readsPerPersona <= 0) return empty;
 
+  const statementDigest =
+    args.statementDigest ?? (args.claim ? claimStatementDigest(args.claim) : undefined);
+  // A pass that binds a ballot commitment always buys fresh reads: a cache hit
+  // would skip the revision, boundary and participant checks below.
+  const bindsCommitment =
+    args.onCommitment !== undefined ||
+    args.claimRevision !== undefined ||
+    args.votingBoundaryMs !== undefined ||
+    args.eligibleVoteSet !== undefined ||
+    args.participantIdentities !== undefined;
+  const cacheable = statementDigest !== undefined && !bindsCommitment;
+  if (cacheable && !args.skipCache) {
+    const cached = getCachedPeerReasoning(args.claimId, args.buyer.slug, statementDigest);
+    if (cached && cached.length > 0) return { ...empty, outcomes: cached };
+  }
+
   const payer = args.payer !== undefined ? args.payer : payingWalletForPersona(args.buyer);
   if (!payer) return empty;
 
@@ -1050,7 +1213,8 @@ async function runPeerReasoningPass(args: BuyPeerReasoningArgs): Promise<PeerRea
     let url =
       `${args.baseUrl.replace(/\/$/, "")}/api/council/reasoning` +
       `?claimId=${encodeURIComponent(String(args.claimId))}` +
-      `&persona=${encodeURIComponent(seller.slug)}`;
+      `&persona=${encodeURIComponent(seller.slug)}` +
+      (statementDigest ? `&statementDigest=${encodeURIComponent(statementDigest)}` : "");
     if (expectedRevision !== null) {
       url += `&claimRevision=${encodeURIComponent(expectedRevision)}`;
     }
@@ -1184,12 +1348,7 @@ async function runPeerReasoningPass(args: BuyPeerReasoningArgs): Promise<PeerRea
     }
   }
 
-  const shouldCommit =
-    args.onCommitment !== undefined ||
-    args.claimRevision !== undefined ||
-    args.votingBoundaryMs !== undefined ||
-    args.eligibleVoteSet !== undefined ||
-    args.participantIdentities !== undefined;
+  const shouldCommit = bindsCommitment;
 
   if (shouldCommit && eligibleSlugs.length > 0) {
     const commitment = createPeerReasoningCommitment({
@@ -1225,6 +1384,9 @@ async function runPeerReasoningPass(args: BuyPeerReasoningArgs): Promise<PeerRea
     remainingUnits,
     totalPaidUnits,
   });
+  if (cacheable && reads.length > 0) {
+    setCachedPeerReasoning(args.claimId, args.buyer.slug, reads, statementDigest);
+  }
   if (nowFn() < deadlineAt) return pass(reads);
   const answered = new Set(reads.map((r) => r.sellerSlug));
   const abstentions: PeerDeadlineAbstention[] = sellers
@@ -1254,6 +1416,9 @@ export async function simulatePeerReasoningScenario(args: {
   readsPerPersona?: number;
   capUsdc?: number;
   rejectEquivocation?: boolean;
+  statementDigest?: string;
+  claim?: ClaimStatementInput;
+  skipCache?: boolean;
 }): Promise<PeerReasoningOutcome> {
   const fakePayer: PayingWallet = {
     address: "GBMGZBFKUNOS7JWPRPF5IMZR27DCR6BEP6SQVFV2I354UPY35FZTIR2Y",
@@ -1311,6 +1476,9 @@ export async function simulatePeerReasoningScenario(args: {
     payer: fakePayer,
     fetchWithBudgetImpl: fakeFetchWithBudget,
     rejectEquivocation: args.rejectEquivocation,
+    statementDigest: args.statementDigest,
+    claim: args.claim,
+    skipCache: args.skipCache,
   });
 }
 
