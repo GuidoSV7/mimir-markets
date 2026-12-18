@@ -20,6 +20,7 @@ import { authorizeRequest } from "@/lib/api/policy";
 import { getAgentTradeRows, getSyncMeta } from "@/lib/db";
 import {
   buildPortfolioPerformanceManifest,
+  resolvePerformanceState,
   type PortfolioPerformanceResponse,
 } from "@/lib/portfolio-performance";
 import { parseAddressParam } from "@/lib/server/api-validation";
@@ -68,9 +69,11 @@ export const readIndexPerformance: PerformanceCalculator = async (address) => {
     freshnessWindowMs: performanceFreshnessWindowMs(),
     source: "index",
   });
+  const points = cumulativePnlPoints(results);
+  const state = resolvePerformanceState(points, performance.settled);
 
   return {
-    points: cumulativePnlPoints(results),
+    points,
     settled: performance.settled,
     cache,
     manifest: buildPortfolioPerformanceManifest({
@@ -78,6 +81,7 @@ export const readIndexPerformance: PerformanceCalculator = async (address) => {
       results,
       cache,
     }),
+    state,
   };
 };
 

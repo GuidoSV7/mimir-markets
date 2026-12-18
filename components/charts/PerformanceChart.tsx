@@ -1,7 +1,8 @@
 "use client";
 
 /**
- * One line chart for both agent P&L and basket NAV.
+ * One line chart for both agent P&L and basket NAV. Missing performance samples
+ * are explained rather than drawn as zero returns.
  *
  * Inline SVG rather than a charting library: this is a path, a baseline and a
  * hover readout — a chart dependency would ship more JavaScript than the rest of
@@ -30,14 +31,16 @@ import {
 } from "@/lib/performance-chart-rows";
 import {
   verifyPortfolioPerformanceManifest,
+  type PerformanceState,
   type PortfolioPerformanceStatementManifest,
 } from "@/lib/portfolio-performance";
 import { formatAtomicUsdc } from "@/lib/usdc";
 
 export interface ChartPoint {
   timestamp: number;
-  /** Display units — USDC for both NAV and cumulative P&L. */
-  value: number;
+  /** Display units — USDC for both NAV and cumulative P&L. Missing samples are null. */
+  value?: number | null;
+  state?: PerformanceState;
   /** Optional coverage/completeness indicator for the observation (0..1 or a label). */
   coverage?: number | string;
 }
@@ -78,6 +81,7 @@ export function PerformanceChart({
   invalidMessage = "Performance data is unavailable.",
   height = 180,
   statementManifest,
+  state: explicitState,
 }: {
   points?: ChartPoint[];
   /** Overlaid series; when present, `points` is ignored. */
@@ -90,6 +94,7 @@ export function PerformanceChart({
   invalidMessage?: string;
   height?: number;
   statementManifest?: PortfolioPerformanceStatementManifest;
+  state?: PerformanceState;
 }) {
   const gradientId = useId();
   const tableId = useId();
@@ -107,17 +112,26 @@ export function PerformanceChart({
 
   const allSeries: ChartSeries[] =
     series && series.length > 0 ? series : points ? [{ points }] : [];
-  const primaryCount = allSeries[0]?.points.length ?? 0;
+  const primaryPoints = allSeries[0]?.points ?? [];
+  const primaryCount = primaryPoints.length;
   const invalid =
     !Number.isFinite(baseline) ||
     allSeries.some((s) =>
       s.points.some(
         (point) =>
+          !point ||
           !Number.isFinite(point.timestamp) ||
           point.timestamp <= 0 ||
-          !Number.isFinite(point.value),
+          (point.value !== null && point.value !== undefined && !Number.isFinite(point.value)),
       ),
     );
+  const effectiveState: PerformanceState = explicitState ?? (
+    invalid
+      ? "unavailable"
+      : allSeries.every((s) => s.points.length === 0)
+        ? "insufficient-history"
+        : "available"
+  );
 
   useEffect(() => {
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -147,10 +161,12 @@ export function PerformanceChart({
   }, [primaryCount]);
 
   const geometry = useMemo(() => {
-    if (invalid || allSeries.length === 0) return null;
+    if (effectiveState !== "available" || allSeries.length === 0) return null;
     const allPoints = allSeries.flatMap((s) => s.points);
-    if (allPoints.length === 0) return null;
-    const values = allPoints.map((point) => point.value);
+    const values = allPoints
+      .map((point) => point.value)
+      .filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+    if (values.length === 0) return null;
     const min = Math.min(baseline, ...values);
     const max = Math.max(baseline, ...values);
     // A flat series would divide by zero; give it a nominal band so it centres.
@@ -161,20 +177,27 @@ export function PerformanceChart({
 
     const buildSeriesGeom = (s: ChartSeries) => {
       const pts = s.points;
-      if (pts.length === 0) return { coords: [] as Array<{ x: number; y: number; timestamp: number; value: number; coverage?: ChartPoint["coverage"] }>, line: "", area: "" };
+      if (pts.length === 0) return { coords: [] as Array<{ x: number; y: number; timestamp: number; value: number | null; coverage?: ChartPoint["coverage"] }>, line: "", area: "" };
       const x = (index: number) =>
         PAD_X + (index / Math.max(1, pts.length - 1)) * (VIEW_WIDTH - PAD_X * 2);
       const coords = pts.map((point, index) => ({
-        x: x(index), y: y(point.value), timestamp: point.timestamp, value: point.value, coverage: point.coverage,
+        x: x(index),
+        // A missing sample keeps its slot on the time axis but is not drawn as a zero return.
+        y: typeof point.value === "number" && Number.isFinite(point.value) ? y(point.value) : y(baseline),
+        timestamp: point.timestamp,
+        value: typeof point.value === "number" && Number.isFinite(point.value) ? point.value : null,
+        coverage: point.coverage,
       }));
+      const numeric = coords.filter((c) => c.value !== null);
+      if (numeric.length === 0) return { coords, line: "", area: "" };
       // A single point has no line; draw a short flat stub so the dot has context.
       const line =
-        pts.length === 1
-          ? `M${PAD_X},${coords[0].y} L${VIEW_WIDTH - PAD_X},${coords[0].y}`
-          : coords
+        numeric.length === 1
+          ? `M${PAD_X},${numeric[0].y} L${VIEW_WIDTH - PAD_X},${numeric[0].y}`
+          : numeric
               .map((c, i) => `${i === 0 ? "M" : "L"}${c.x.toFixed(1)},${c.y.toFixed(1)}`)
               .join(" ");
-      const endX = pts.length === 1 ? VIEW_WIDTH - PAD_X : coords[coords.length - 1].x;
+      const endX = numeric.length === 1 ? VIEW_WIDTH - PAD_X : numeric[numeric.length - 1].x;
       const area = `${line} L${endX.toFixed(1)},${VIEW_HEIGHT - PAD_Y} L${PAD_X},${VIEW_HEIGHT - PAD_Y} Z`;
       return { coords, line, area };
     };
@@ -187,12 +210,13 @@ export function PerformanceChart({
       firstTimestamp: Math.min(...allTimestamps),
       lastTimestamp: Math.max(...allTimestamps),
     };
-  }, [allSeries, baseline, invalid]);
+  }, [allSeries, baseline, effectiveState]);
 
-  if (invalid) {
+  if (effectiveState === "unavailable") {
     return (
       <div
         role="alert"
+        data-state="unavailable"
         className="border border-pv-danger/30 bg-pv-danger/[0.06] px-4 py-12 text-center text-sm text-pv-muted"
       >
         {invalidMessage}
@@ -202,7 +226,10 @@ export function PerformanceChart({
 
   if (!geometry) {
     return (
-      <div className="border border-pv-ink/[0.1] bg-pv-surface/40 px-4 py-12 text-center text-sm text-pv-muted">
+      <div
+        data-state="insufficient-history"
+        className="border border-pv-ink/[0.1] bg-pv-surface/40 px-4 py-12 text-center text-sm text-pv-muted"
+      >
         {emptyMessage}
       </div>
     );
@@ -215,10 +242,13 @@ export function PerformanceChart({
   const activeCoord = primary.coords[active];
   const activePoint = activeCoord ?? primary.coords[count - 1];
   const last = primary.coords[count - 1];
-  const up = last.value >= baseline;
+  const lastValue = last?.value ?? baseline;
+  const up = lastValue >= baseline;
   const strokeDefault = allSeries[0]?.stroke ?? (up ? "rgb(var(--pv-accent))" : "rgb(var(--pv-danger))");
   const length = pathRef.current?.getTotalLength?.() ?? 2000;
-  const table = buildPerformanceChartRows(points, valueSuffix);
+  const table = buildPerformanceChartRows(primaryPoints, valueSuffix, { state: effectiveState });
+  const formatValue = (value: number | null) =>
+    value === null ? "unavailable" : `${value.toFixed(2)}${valueSuffix}`;
 
   const moveFocus = (next: number) => {
     const clamped = Math.max(0, Math.min(count - 1, next));
@@ -250,10 +280,10 @@ export function PerformanceChart({
     }
   };
 
-  const activeDescription = `${formatDay(activePoint.timestamp)}, value ${activePoint.value.toFixed(2)}${valueSuffix}, ${formatCoverage(activePoint.coverage)}, observation ${active + 1} of ${count}`;
+  const activeDescription = `${formatDay(activePoint.timestamp)}, value ${formatValue(activePoint.value)}, ${formatCoverage(activePoint.coverage)}, observation ${active + 1} of ${count}`;
 
   return (
-    <figure className="border border-pv-ink/[0.1] bg-pv-surface/40 p-3">
+    <figure data-state="available" className="border border-pv-ink/[0.1] bg-pv-surface/40 p-3">
       <svg
         ref={svgRef}
         viewBox={`0 0 ${VIEW_WIDTH} ${VIEW_HEIGHT}`}
@@ -262,7 +292,7 @@ export function PerformanceChart({
         role="img"
         tabIndex={0}
         aria-roledescription="chart"
-        aria-label={`${label}: ${count} point${count === 1 ? "" : "s"}, ending at ${last.value.toFixed(2)}${valueSuffix}. Use left and right arrow keys to move between observations. Currently ${activeDescription}.`}
+        aria-label={`${label}: ${count} point${count === 1 ? "" : "s"}, ending at ${formatValue(last?.value ?? null)}. Use left and right arrow keys to move between observations. Currently ${activeDescription}.`}
         aria-valuetext={activeDescription}
         onKeyDown={onKeyDown}
         onFocus={() => {
@@ -366,7 +396,7 @@ export function PerformanceChart({
       <figcaption className="mt-2 flex items-center justify-between gap-3 font-mono text-[10px] uppercase tracking-wider text-pv-muted">
         <span>{formatDay(geometry.firstTimestamp)}</span>
         <span className="text-pv-text">
-          {formatDay(activePoint.timestamp)} · {activePoint.value.toFixed(2)}{valueSuffix} · {formatCoverage(activePoint.coverage)}
+          {formatDay(activePoint.timestamp)} · {formatValue(activePoint.value)} · {formatCoverage(activePoint.coverage)}
         </span>
         <span>{formatDay(geometry.lastTimestamp)}</span>
       </figcaption>

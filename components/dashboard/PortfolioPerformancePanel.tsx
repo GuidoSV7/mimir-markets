@@ -124,6 +124,7 @@ export default function PortfolioPerformancePanel({
             emptyMessage={t("portfolioPerformanceEmpty")}
             invalidMessage={t("portfolioPerformanceInvalid")}
             statementManifest={data.manifest}
+            state={data.state}
           />
         </>
       ) : null}
