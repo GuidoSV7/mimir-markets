@@ -116,6 +116,117 @@ export interface PortfolioPerformanceResponse {
   manifest?: PortfolioPerformanceStatementManifest;
   /** Explicit performance state without inventing zero returns for missing samples. */
   state?: PerformanceState;
+  /** Observation coverage: last trusted ledger and known unobserved intervals. */
+  coverage?: PerformanceObservationCoverage;
+}
+
+/** A span (ms timestamps) for which no observations exist; never rendered as zero. */
+export interface PerformanceMissingInterval {
+  startTimestamp: number;
+  endTimestamp: number;
+  reason?: string;
+}
+
+export interface PerformanceObservationCoverage {
+  /** Last ledger the index trusts as fully ingested, or null when unknown. */
+  lastTrustedLedger: number | null;
+  missingIntervals: PerformanceMissingInterval[];
+}
+
+function isPositiveTimestamp(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
+function isPerformanceMissingInterval(value: unknown): value is PerformanceMissingInterval {
+  if (!value || typeof value !== "object") return false;
+  const item = value as Record<string, unknown>;
+  return (
+    isPositiveTimestamp(item.startTimestamp) &&
+    isPositiveTimestamp(item.endTimestamp) &&
+    item.endTimestamp > item.startTimestamp &&
+    (item.reason === undefined || typeof item.reason === "string")
+  );
+}
+
+export function isPerformanceObservationCoverage(
+  value: unknown,
+): value is PerformanceObservationCoverage {
+  if (!value || typeof value !== "object") return false;
+  const coverage = value as Record<string, unknown>;
+  const ledger = coverage.lastTrustedLedger;
+  if (ledger !== null && !(Number.isSafeInteger(ledger) && (ledger as number) >= 0)) return false;
+  return (
+    Array.isArray(coverage.missingIntervals) &&
+    coverage.missingIntervals.every(isPerformanceMissingInterval)
+  );
+}
+
+/** Parse a stored ledger sequence; anything but a non-negative integer is null (fail closed). */
+export function parseTrustedLedger(value: unknown): number | null {
+  if (typeof value === "number") {
+    return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  }
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) ? parsed : null;
+}
+
+export function formatTrustedLedger(ledger: number | null | undefined): string {
+  return typeof ledger === "number" ? `#${ledger.toLocaleString("en-US")}` : "unavailable";
+}
+
+/** Drop malformed intervals, sort by start, and merge overlapping or touching spans. */
+export function normalizeMissingIntervals(
+  intervals: readonly PerformanceMissingInterval[] | null | undefined,
+): PerformanceMissingInterval[] {
+  if (!Array.isArray(intervals)) return [];
+  const sorted = intervals
+    .filter(isPerformanceMissingInterval)
+    .slice()
+    .sort((a, b) => a.startTimestamp - b.startTimestamp || a.endTimestamp - b.endTimestamp);
+  const merged: PerformanceMissingInterval[] = [];
+  for (const interval of sorted) {
+    const last = merged[merged.length - 1];
+    if (last && interval.startTimestamp <= last.endTimestamp) {
+      const reason = last.reason ?? interval.reason;
+      merged[merged.length - 1] = {
+        startTimestamp: last.startTimestamp,
+        endTimestamp: Math.max(last.endTimestamp, interval.endTimestamp),
+        ...(reason !== undefined ? { reason } : {}),
+      };
+      continue;
+    }
+    merged.push({
+      startTimestamp: interval.startTimestamp,
+      endTimestamp: interval.endTimestamp,
+      ...(interval.reason !== undefined ? { reason: interval.reason } : {}),
+    });
+  }
+  return merged;
+}
+
+/**
+ * Split a time-ordered series into observed segments so a chart never draws a
+ * line (and so never implies a value, including zero) across a missing interval.
+ */
+export function splitPointsByMissingIntervals<T extends { timestamp: number }>(
+  points: readonly T[],
+  intervals: readonly PerformanceMissingInterval[],
+): T[][] {
+  if (points.length === 0) return [];
+  const segments: T[][] = [[points[0]]];
+  for (let i = 1; i < points.length; i += 1) {
+    const prev = points[i - 1].timestamp;
+    const next = points[i].timestamp;
+    const gapBetween = intervals.some(
+      (interval) => interval.startTimestamp < next && interval.endTimestamp > prev,
+    );
+    if (gapBetween) segments.push([points[i]]);
+    else segments[segments.length - 1].push(points[i]);
+  }
+  return segments;
 }
 
 const SIGNED_INTEGER_RE = /^-?\d+$/;
@@ -682,6 +793,10 @@ export function isPortfolioPerformanceResponse(
     );
   });
   if (!pointsValid) return false;
+
+  if (response.coverage !== undefined && !isPerformanceObservationCoverage(response.coverage)) {
+    return false;
+  }
 
   if (response.manifest !== undefined) {
     if (!isPortfolioPerformanceStatementManifest(response.manifest)) return false;

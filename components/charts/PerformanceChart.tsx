@@ -12,6 +12,10 @@
  * hover readout — a chart dependency would ship more JavaScript than the rest of
  * the page. Colours come from theme tokens so it inverts with the palette.
  *
+ * Missing observation intervals are rendered as hatched gap bands and break the
+ * series line, so unobserved periods are visually distinct from verified zero
+ * performance.
+ *
  * The line draws itself on mount via stroke-dasharray, which animates on the
  * compositor rather than by re-rendering React on every frame. Anyone who asked
  * their system not to animate gets the finished line immediately.
@@ -46,6 +50,11 @@ import {
   type PortfolioChartRange,
   type TimeBounds,
   type PortfolioPerformanceStatementManifest,
+  formatTrustedLedger,
+  normalizeMissingIntervals,
+  splitPointsByMissingIntervals,
+  type PerformanceMissingInterval,
+  type PerformanceObservationCoverage,
 } from "@/lib/portfolio-performance";
 import { formatAtomicUsdc } from "@/lib/usdc";
 
@@ -107,6 +116,8 @@ export function PerformanceChart({
   onRangeChange,
   syncUrl = true,
   showRangeControls = true,
+  coverage,
+  stale = false,
 }: {
   points?: ChartPoint[];
   /** Overlaid series; when present, `points` is ignored. */
@@ -129,8 +140,13 @@ export function PerformanceChart({
   syncUrl?: boolean;
   /** Show the range buttons (default: true). */
   showRangeControls?: boolean;
+  /** Observation coverage metadata (last trusted ledger and missing intervals). */
+  coverage?: PerformanceObservationCoverage;
+  /** Marks the chart as displaying stale indexed data. */
+  stale?: boolean;
 }) {
   const gradientId = useId();
+  const gapPatternId = useId();
   const tableId = useId();
   const [drawn, setDrawn] = useState(false);
   const [hover, setHover] = useState<number | null>(null);
@@ -297,6 +313,10 @@ export function PerformanceChart({
         ? "insufficient-history"
         : "available"
   );
+  const missingIntervals = useMemo<PerformanceMissingInterval[]>(
+    () => normalizeMissingIntervals(coverage?.missingIntervals),
+    [coverage?.missingIntervals],
+  );
 
   useEffect(() => {
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -337,16 +357,29 @@ export function PerformanceChart({
     // A flat series would divide by zero; give it a nominal band so it centres.
     const span = max - min || Math.max(1, Math.abs(max) * 0.02);
 
+    const timestamps = [
+      ...allPoints.map((point) => point.timestamp),
+      ...missingIntervals.flatMap((interval) => [interval.startTimestamp, interval.endTimestamp]),
+    ];
+    const minTs = Math.min(...timestamps);
+    const maxTs = Math.max(...timestamps);
+    const tsSpan = maxTs - minTs;
+
+    const xForTimestamp = (ts: number, fallbackIndex: number, total: number) => {
+      if (tsSpan > 0) {
+        return PAD_X + ((ts - minTs) / tsSpan) * (VIEW_WIDTH - PAD_X * 2);
+      }
+      return PAD_X + (fallbackIndex / Math.max(1, total - 1)) * (VIEW_WIDTH - PAD_X * 2);
+    };
+
     const y = (value: number) =>
       VIEW_HEIGHT - PAD_Y - ((value - min) / span) * (VIEW_HEIGHT - PAD_Y * 2);
 
     const buildSeriesGeom = (s: ChartSeries) => {
       const pts = s.points;
       if (pts.length === 0) return { coords: [] as Array<{ x: number; y: number; timestamp: number; value: number | null; coverage?: ChartPoint["coverage"] }>, line: "", area: "" };
-      const x = (index: number) =>
-        PAD_X + (index / Math.max(1, pts.length - 1)) * (VIEW_WIDTH - PAD_X * 2);
       const coords = pts.map((point, index) => ({
-        x: x(index),
+        x: xForTimestamp(point.timestamp, index, pts.length),
         // A missing sample keeps its slot on the time axis but is not drawn as a zero return.
         y: typeof point.value === "number" && Number.isFinite(point.value) ? y(point.value) : y(baseline),
         timestamp: point.timestamp,
@@ -355,27 +388,80 @@ export function PerformanceChart({
       }));
       const numeric = coords.filter((c) => c.value !== null);
       if (numeric.length === 0) return { coords, line: "", area: "" };
-      // A single point has no line; draw a short flat stub so the dot has context.
-      const line =
-        numeric.length === 1
-          ? `M${PAD_X},${numeric[0].y} L${VIEW_WIDTH - PAD_X},${numeric[0].y}`
-          : numeric
-              .map((c, i) => `${i === 0 ? "M" : "L"}${c.x.toFixed(1)},${c.y.toFixed(1)}`)
-              .join(" ");
-      const endX = numeric.length === 1 ? VIEW_WIDTH - PAD_X : numeric[numeric.length - 1].x;
-      const area = `${line} L${endX.toFixed(1)},${VIEW_HEIGHT - PAD_Y} L${PAD_X},${VIEW_HEIGHT - PAD_Y} Z`;
-      return { coords, line, area };
+      const bottom = VIEW_HEIGHT - PAD_Y;
+      // A lone point with no gaps gets a full-width flat stub so the dot has context.
+      if (numeric.length === 1 && missingIntervals.length === 0) {
+        const line = `M${PAD_X},${numeric[0].y} L${VIEW_WIDTH - PAD_X},${numeric[0].y}`;
+        return { coords, line, area: `${line} L${VIEW_WIDTH - PAD_X},${bottom} L${PAD_X},${bottom} Z` };
+      }
+      // Break the line across missing intervals so a gap is never bridged or
+      // mistaken for verified zero performance.
+      const parts = splitPointsByMissingIntervals(numeric, missingIntervals).map((seg) => {
+        const left = seg.length === 1 ? Math.max(PAD_X, seg[0].x - 10) : seg[0].x;
+        const right = seg.length === 1 ? Math.min(VIEW_WIDTH - PAD_X, seg[0].x + 10) : seg[seg.length - 1].x;
+        const segLine =
+          seg.length === 1
+            ? `M${left.toFixed(1)},${seg[0].y.toFixed(1)} L${right.toFixed(1)},${seg[0].y.toFixed(1)}`
+            : seg.map((c, i) => `${i === 0 ? "M" : "L"}${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(" ");
+        return {
+          line: segLine,
+          area: `${segLine} L${right.toFixed(1)},${bottom} L${left.toFixed(1)},${bottom} Z`,
+        };
+      });
+      return {
+        coords,
+        line: parts.map((p) => p.line).join(" "),
+        area: parts.map((p) => p.area).join(" "),
+      };
     };
 
     const seriesGeoms = allSeries.map(buildSeriesGeom);
+    const gapRects = missingIntervals.map((interval) => {
+      const x1 = xForTimestamp(interval.startTimestamp, 0, 2);
+      const x2 = xForTimestamp(interval.endTimestamp, 1, 2);
+      return { x: Math.min(x1, x2), width: Math.max(6, Math.abs(x2 - x1)), interval };
+    });
     const allTimestamps = allPoints.map((p) => p.timestamp);
     return {
       seriesGeoms,
+      gapRects,
       baselineY: y(baseline),
       firstTimestamp: Math.min(...allTimestamps),
       lastTimestamp: Math.max(...allTimestamps),
     };
-  }, [allSeries, baseline, effectiveState]);
+  }, [allSeries, baseline, effectiveState, missingIntervals]);
+
+  const hasCoverageBanner = Boolean(coverage) || stale;
+  const coverageBanner = hasCoverageBanner ? (
+    <div
+      data-performance-coverage="true"
+      className="mb-2 flex flex-wrap items-center justify-between gap-2 border-b border-pv-ink/[0.08] pb-2 font-mono text-[10px] uppercase tracking-wider text-pv-muted"
+    >
+      <span>
+        {coverage
+          ? `Last trusted ledger ${formatTrustedLedger(coverage.lastTrustedLedger)}`
+          : "Observation coverage"}
+      </span>
+      <div className="flex flex-wrap items-center gap-2">
+        {missingIntervals.length > 0 ? (
+          <span
+            data-missing-intervals={missingIntervals.length}
+            className="rounded-sm border border-pv-ink/[0.18] bg-pv-ink/[0.05] px-1.5 py-0.5 text-pv-text"
+          >
+            {missingIntervals.length} missing interval{missingIntervals.length === 1 ? "" : "s"} (gap ≠ 0.00{valueSuffix})
+          </span>
+        ) : null}
+        {stale ? (
+          <span
+            data-stale-data="true"
+            className="rounded-sm border border-pv-danger/40 bg-pv-danger/[0.08] px-1.5 py-0.5 text-pv-danger"
+          >
+            Stale data
+          </span>
+        ) : null}
+      </div>
+    </div>
+  ) : null;
 
   if (effectiveState === "unavailable") {
     return (
@@ -426,6 +512,7 @@ export function PerformanceChart({
     return (
       <figure ref={containerRef} data-state="insufficient-history" className="border border-pv-ink/[0.1] bg-pv-surface/40 p-3">
         {rangeControls}
+        {coverageBanner}
         <div className="px-4 py-12 text-center text-sm text-pv-muted">{emptyMessage}</div>
       </figure>
     );
@@ -481,6 +568,7 @@ export function PerformanceChart({
   return (
     <figure ref={containerRef} data-state="available" className="border border-pv-ink/[0.1] bg-pv-surface/40 p-3">
       {rangeControls}
+      {coverageBanner}
       <svg
         ref={svgRef}
         viewBox={`0 0 ${VIEW_WIDTH} ${VIEW_HEIGHT}`}
@@ -489,7 +577,7 @@ export function PerformanceChart({
         role="img"
         tabIndex={0}
         aria-roledescription="chart"
-        aria-label={`${label}: ${count} point${count === 1 ? "" : "s"}, ending at ${formatValue(last?.value ?? null)}. Use left and right arrow keys to move between observations. Currently ${activeDescription}.`}
+        aria-label={`${label}: ${count} point${count === 1 ? "" : "s"}, ending at ${formatValue(last?.value ?? null)}. ${missingIntervals.length > 0 ? `${missingIntervals.length} missing interval${missingIntervals.length === 1 ? "" : "s"}. ` : ""}${stale ? "Stale data. " : ""}Use left and right arrow keys to move between observations. Currently ${activeDescription}.`}
         aria-valuetext={activeDescription}
         onKeyDown={onKeyDown}
         onFocus={() => {
@@ -505,7 +593,43 @@ export function PerformanceChart({
             <stop offset="0%" stopColor={strokeDefault} stopOpacity="0.22" />
             <stop offset="100%" stopColor={strokeDefault} stopOpacity="0" />
           </linearGradient>
+          <pattern
+            id={gapPatternId}
+            width="8"
+            height="8"
+            patternUnits="userSpaceOnUse"
+            patternTransform="rotate(45)"
+          >
+            <line
+              x1="0"
+              y1="0"
+              x2="0"
+              y2="8"
+              stroke="rgb(var(--pv-ink) / 0.22)"
+              strokeWidth="2"
+            />
+          </pattern>
         </defs>
+
+        {/* Missing-interval bands: hatched shading distinct from a verified zero line */}
+        {geometry.gapRects.map((gap, index) => (
+          <g key={`gap-${gap.interval.startTimestamp}-${gap.interval.endTimestamp}-${index}`} data-performance-gap="true">
+            <rect
+              x={gap.x}
+              y={PAD_Y}
+              width={gap.width}
+              height={VIEW_HEIGHT - PAD_Y * 2}
+              fill={`url(#${gapPatternId})`}
+              stroke="rgb(var(--pv-ink) / 0.24)"
+              strokeWidth="1"
+              strokeDasharray="2 2"
+            >
+              <title>
+                {`Missing observation interval: ${formatDay(gap.interval.startTimestamp)} to ${formatDay(gap.interval.endTimestamp)}${gap.interval.reason ? ` (${gap.interval.reason})` : ""}`}
+              </title>
+            </rect>
+          </g>
+        ))}
 
         <line
           x1={PAD_X}
@@ -629,6 +753,19 @@ export function PerformanceChart({
                 ))}
               </tbody>
             </table>
+            {missingIntervals.length > 0 && (
+              <div className="mt-2 border-t border-pv-ink/[0.1] pt-2 font-mono text-xs text-pv-muted">
+                <p className="font-semibold text-pv-text">Missing observation intervals (not zero):</p>
+                <ul className="mt-1 list-disc pl-4">
+                  {missingIntervals.map((interval, index) => (
+                    <li key={`table-gap-${interval.startTimestamp}-${index}`}>
+                      {formatDay(interval.startTimestamp)} to {formatDay(interval.endTimestamp)}
+                      {interval.reason ? ` — ${interval.reason}` : ""}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
             {table.truncated && (
               <p className="mt-1 text-xs text-pv-muted">
                 Showing the last {table.rows.length} of {table.total} points.

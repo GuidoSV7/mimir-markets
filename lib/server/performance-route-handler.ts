@@ -21,10 +21,12 @@ import { getAgentTradeRows, getSyncMeta } from "@/lib/db";
 import {
   buildPortfolioPerformanceManifest,
   resolvePerformanceState,
+  parseTrustedLedger,
   type PortfolioPerformanceResponse,
 } from "@/lib/portfolio-performance";
 import { parseAddressParam } from "@/lib/server/api-validation";
 import { cachedFor } from "@/lib/server/ttl-cache";
+import { CLAIM_EVENTS_CURSOR_KEY } from "@/lib/server/vs-index";
 import { buildVSCacheFreshness } from "@/lib/vs-freshness";
 
 export const PERFORMANCE_ROUTE = "/api/performance/[address]";
@@ -50,18 +52,20 @@ function performanceFreshnessWindowMs(): number {
     : DEFAULT_SYNC_INTERVAL_MS;
 }
 
-/** What the endpoint costs: two read-index queries plus the P&L fold. */
+/** What the endpoint costs: three read-index queries plus the P&L fold. */
 export type PerformanceCalculator = (
   address: string,
 ) => Promise<PortfolioPerformanceResponse>;
 
 export const readIndexPerformance: PerformanceCalculator = async (address) => {
-  const [rows, lastSettlementSync] = await Promise.all([
+  const [rows, lastSettlementSync, rawTrustedLedger] = await Promise.all([
     getAgentTradeRows(address),
     getSyncMeta(SETTLEMENT_LAST_SYNC_META_KEY),
+    getSyncMeta(CLAIM_EVENTS_CURSOR_KEY),
   ]);
   const { performance, results } = computeAgentPerformance(rows);
   const updatedAtMs = Number(lastSettlementSync ?? "0");
+  const lastTrustedLedger = parseTrustedLedger(rawTrustedLedger);
 
   const cache = buildVSCacheFreshness({
     updatedAtMs:
@@ -82,6 +86,10 @@ export const readIndexPerformance: PerformanceCalculator = async (address) => {
       cache,
     }),
     state,
+    coverage: {
+      lastTrustedLedger,
+      missingIntervals: [],
+    },
   };
 };
 

@@ -125,6 +125,8 @@ export default function PortfolioPerformancePanel({
             invalidMessage={t("portfolioPerformanceInvalid")}
             statementManifest={data.manifest}
             state={data.state}
+            coverage={data.coverage}
+            stale={data.cache.status === "stale"}
           />
         </>
       ) : null}
