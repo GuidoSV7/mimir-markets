@@ -35,6 +35,8 @@ mod test_fee_rounding;
 #[cfg(test)]
 mod test_fees;
 #[cfg(test)]
+mod test_fee_recipient_transition;
+#[cfg(test)]
 mod test_lifecycle;
 #[cfg(test)]
 mod test_pagination;
