@@ -185,9 +185,9 @@ export function sumTodayStake(
  * the daily exposure can be computed. Best-effort: a claim whose challengers
  * cannot be read contributes nothing, which is the same as before this guard.
  */
-async function gatherWalletStakes(wallet: AgentWallet): Promise<Array<{ address: string; amount: number; stakedAtMs?: number }>> {
+async function gatherWalletStakes(wallet: AgentWallet): Promise<Array<{ claimId: number; address: string; amount: number; stakedAtMs?: number }>> {
   const rows = await getClaimsByFilter({ states: ["open", "active", "settled"], limit: 200 }).catch(() => []);
-  const out: Array<{ address: string; amount: number; stakedAtMs?: number }> = [];
+  const out: Array<{ claimId: number; address: string; amount: number; stakedAtMs?: number }> = [];
   for (const claim of rows) {
     const challengers = await getChallengersByClaimId(claim.id).catch(() => []);
     for (const c of challengers) {
@@ -198,7 +198,7 @@ async function gatherWalletStakes(wallet: AgentWallet): Promise<Array<{ address:
         : raw.stakedAt != null
           ? Number(raw.stakedAt)
           : undefined;
-      out.push({ address: c.address, amount: Number(raw.amount ?? 0), stakedAtMs });
+      out.push({ claimId: claim.id, address: c.address, amount: Number(raw.amount ?? 0), stakedAtMs });
     }
   }
   return out;
@@ -396,12 +396,19 @@ async function runTrader(persona: TraderPersona): Promise<void> {
   const record = await ensureRegistered(persona, wallet);
   const todayStaked = sumTodayStake(await gatherWalletStakes(wallet), wallet.address);
   const maxDaily = record.limits.maxDailyExposureUsdc;
+  // Restart-safe: a claim this wallet already holds a stake on (confirmed or
+  // still-uncertain from a previous process) is never re-staked automatically.
+  const alreadyStaked = new Set((await gatherWalletStakes(wallet)).map((s) => s.claimId));
 
   const signalStore = getSignalStore();
   let staked = 0;
   let paidReads = 0;
   for (const claim of joinable) {
     if (staked >= MAX_STAKES_PER_CYCLE) break;
+    if (alreadyStaked.has(claim.id)) {
+      console.log(`[traders]   skip #${claim.id}: existing stake from a prior run, not re-staking`);
+      continue;
+    }
     const signalId = buildSignalIdentity(persona.agentId, claim.id);
     if (signalStore.isConsumed(signalId)) {
       console.log(`[traders]   #${claim.id} signal ${signalId} already consumed — skipping quote purchase`);

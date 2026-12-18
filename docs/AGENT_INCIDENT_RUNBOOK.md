@@ -15,6 +15,15 @@ To inspect the oracle settlement backlog without signing or submitting anything,
 The report is read-only and contains no private source data, evidence payloads, or signing seeds. Only identifiers, timestamps, statuses, and counts are emitted. It never loads a signer and cannot trigger a transaction. Soroban contract state remains authoritative; the report reflects the read index and fresh `get_claim` state where available.
 
 Use it to decide whether a backlog needs attention, for example when unresolved age grows or uncertain transaction counts are non-zero. Resolve uncertain transactions by reconciling the retained transaction hash as described above, not by editing the report or the read index.
+## Trader position reconciliation after restart
+
+On restart, the trader worker skips any claim on which its wallet already holds a stake before issuing a new one. Today that check reads the indexed challenger list, so it can only prevent a stake, never authorize one; Soroban contract state stays authoritative. The intent reconciliation helpers (`reconcileIntents` in `lib/agents/sequence-manager.ts`, `reconcileTraderPositions` in `lib/agents/store.ts`) implement the rules below but are not yet wired into the worker.
+
+- Intents confirmed on chain are marked settled locally and are not re-submitted.
+- Intents with no matching chain position and no uncertain submission are eligible for the normal policy path.
+- Intents whose submission outcome is uncertain (timeout, dropped response, unknown transaction hash) are preserved as `uncertain` and are never re-staked automatically. Reconcile the retained transaction hash and fresh chain state, then resolve the intent manually.
+
+To roll back this behavior, deploy the previous trader worker. Persisted intent records are additive and can be ignored by older code; no contract migration is required.
 
 1. Pause only the affected surface: `MIMIR_PAUSE_RESEARCH`, `MIMIR_PAUSE_X402_BUYING`, `MIMIR_PAUSE_COPY_EXECUTION`, or funded actions. For one actor use `RESEARCH_PAUSED_AGENT_IDS`, `MIMIR_PAUSED_X402_BUYERS`, or the wallet policy's `paused` bit. Withdrawal/read paths stay available.
 1. Pause only the affected surface: `MIMIR_PAUSE_RESEARCH`, `MIMIR_PAUSE_X402_BUYING`, `MIMIR_PAUSE_COPY_EXECUTION`, or funded actions. For one actor use `RESEARCH_PAUSED_AGENT_IDs`, `MIMIR_PAUSED_X402_BUYERS`, or the wallet policy's `paused` bit. Withdrawal/read paths stay available.
