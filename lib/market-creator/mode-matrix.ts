@@ -150,7 +150,11 @@ export type CreatorDecisionCode =
   /** Rejected because creator wallet liquidity cannot back fixed-odds liability. */
   | "insufficient_liquidity"
   /** Rejected because the requested settlement mode is unsupported on the current contract. */
-  | "unsupported_mode";
+  | "unsupported_mode"
+  /** Run admission refused: the per-run, per-mode or per-creator quota is reached. */
+  | "run_quota"
+  | "mode_quota"
+  | "creator_quota";
 
 export interface ModeDecision {
   settlementMode: SettlementMode;
@@ -410,6 +414,8 @@ export interface RunSlot {
 export interface AdmissionResult {
   admitted: boolean;
   reason?: "duplicate" | "category_quota" | "mode_quota" | "creator_quota" | "run_quota";
+  /** Distinct machine-readable decision code exposing quota/duplication boundaries. */
+  decisionCode?: CreatorDecisionCode;
 }
 
 /**
@@ -426,25 +432,29 @@ export function admitToRun(
   maxPerRun = 5,
 ): AdmissionResult {
   if (isDuplicate(candidate.signature, accepted.map((slot) => slot.signature))) {
-    return { admitted: false, reason: "duplicate" };
+    return { admitted: false, reason: "duplicate", decisionCode: "duplicate_candidate" };
   }
-  if (accepted.length >= maxPerRun) return { admitted: false, reason: "run_quota" };
+  if (accepted.length >= maxPerRun) {
+    return { admitted: false, reason: "run_quota", decisionCode: "run_quota" };
+  }
   const inCategory = accepted.filter((slot) => slot.category === candidate.category).length;
   if (inCategory >= policy.maxPerCategoryPerRun) {
-    return { admitted: false, reason: "category_quota" };
+    return { admitted: false, reason: "category_quota", decisionCode: "category_budget_exhausted" };
   }
   // Mode and creator caps only apply when the slot declares them: an older caller
   // that supplies neither keeps its previous behaviour rather than being refused
   // by a field it does not know about.
   if (candidate.mode) {
     const inMode = accepted.filter((slot) => slot.mode === candidate.mode).length;
-    if (inMode >= policy.maxPerModePerRun) return { admitted: false, reason: "mode_quota" };
+    if (inMode >= policy.maxPerModePerRun) {
+      return { admitted: false, reason: "mode_quota", decisionCode: "mode_quota" };
+    }
   }
   if (candidate.creator) {
     const key = candidate.creator.toLowerCase();
     const byCreator = accepted.filter((slot) => slot.creator?.toLowerCase() === key).length;
     if (byCreator >= policy.maxPerCreatorPerRun) {
-      return { admitted: false, reason: "creator_quota" };
+      return { admitted: false, reason: "creator_quota", decisionCode: "creator_quota" };
     }
   }
   return { admitted: true };

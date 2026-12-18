@@ -975,7 +975,7 @@ async function run(): Promise<void> {
     });
     if (!exposureGate.allowed) {
       console.log(
-        `[market-creator] Exposure cap blocks further creates — ${exposureGate.blockedBy} ` +
+        `[market-creator] Exposure cap blocks further creates [decision_code: global_exposure_exceeded] — ${exposureGate.blockedBy} ` +
           `(policy max ${CREATOR_POLICY.maxOpenExposureUsdc} USDC).`,
       );
       break;
