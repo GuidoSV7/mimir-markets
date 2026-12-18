@@ -1,4 +1,4 @@
-/**
+/*
  * Agent performance from settled markets.
  *
  * The read index stores stakes in display USDC (a NUMERIC column holding 2, not
@@ -62,11 +62,11 @@ export interface AgentPerformance {
 /**
  * Display USDC to atomic, without going through a float multiply.
  *
- * `2.05 * 1e7` is 20499999.999999998 in IEEE-754; rounding the string instead keeps
+ * `2.05 * 1e7` is 20499999.999999998 in IEEE754; rounding the string instead keeps
  * the last decimal honest.
  *
  * The scale comes from {@link USDC_DECIMALS}, not a literal. It was hardcoded at 6
- * — correct for a 6-decimal ERC-20, wrong here — which made every P&L on this page
+ * — correct for a 6-decimal ERC-20, wrong here — and made every P&L on this page
  * a factor of ten smaller than the same money everywhere else in the app.
  *
  * Deliberately NOT `usdcToUnits`: that one throws on a negative or non-finite
