@@ -4,6 +4,10 @@
  * One line chart for both agent P&L and basket NAV. Missing performance samples
  * are explained rather than drawn as zero returns.
  *
+ * The selected range is kept in normalized URL state: invalid or contradictory
+ * time bounds are rejected, and valid ranges are restored across navigation
+ * without resetting keyboard focus.
+ *
  * Inline SVG rather than a charting library: this is a path, a baseline and a
  * hover readout — a chart dependency would ship more JavaScript than the rest of
  * the page. Colours come from theme tokens so it inverts with the palette.
@@ -22,7 +26,7 @@
  * observation instead of jumping as the series grows.
  */
 
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useReducer, useRef, useState } from "react";
 
 import {
   buildPerformanceChartRows,
@@ -30,8 +34,17 @@ import {
   MAX_TABLE_ROWS,
 } from "@/lib/performance-chart-rows";
 import {
+  PORTFOLIO_CHART_RANGES,
+  parsePerformanceRangeUrlParams,
+  performanceRangeReducer,
+  reducePerformancePoints,
+  serializePerformanceRangeUrlParams,
+  validateTimeBounds,
   verifyPortfolioPerformanceManifest,
+  type PerformanceRangeState,
   type PerformanceState,
+  type PortfolioChartRange,
+  type TimeBounds,
   type PortfolioPerformanceStatementManifest,
 } from "@/lib/portfolio-performance";
 import { formatAtomicUsdc } from "@/lib/usdc";
@@ -63,6 +76,13 @@ function formatDay(timestamp: number): string {
   return formatChartDay(timestamp);
 }
 
+const RANGE_LABELS: Record<PortfolioChartRange, string> = {
+  "24h": "24h",
+  "7d": "7d",
+  "30d": "30d",
+  all: "All",
+};
+
 function formatCoverage(coverage: ChartPoint["coverage"]): string {
   if (coverage === undefined || coverage === null || coverage === "") return "coverage unknown";
   if (typeof coverage === "number") {
@@ -82,6 +102,11 @@ export function PerformanceChart({
   height = 180,
   statementManifest,
   state: explicitState,
+  range: propRange,
+  timeBounds: propBounds,
+  onRangeChange,
+  syncUrl = true,
+  showRangeControls = true,
 }: {
   points?: ChartPoint[];
   /** Overlaid series; when present, `points` is ignored. */
@@ -95,6 +120,15 @@ export function PerformanceChart({
   height?: number;
   statementManifest?: PortfolioPerformanceStatementManifest;
   state?: PerformanceState;
+  /** Initial or controlled chart range. */
+  range?: PortfolioChartRange;
+  timeBounds?: TimeBounds;
+  /** Fired when the user selects a range. */
+  onRangeChange?: (range: PortfolioChartRange, bounds?: TimeBounds) => void;
+  /** Keep the selected range in normalized URL state (default: true). */
+  syncUrl?: boolean;
+  /** Show the range buttons (default: true). */
+  showRangeControls?: boolean;
 }) {
   const gradientId = useId();
   const tableId = useId();
@@ -105,13 +139,144 @@ export function PerformanceChart({
   const [showData, setShowData] = useState(false);
   const pathRef = useRef<SVGPathElement>(null);
   const svgRef = useRef<SVGSVGElement>(null);
+  const containerRef = useRef<HTMLElement>(null);
+
+  // Initialize range state from normalized URL or initial props
+  const [rangeState, dispatch] = useReducer(performanceRangeReducer, undefined, () => {
+    let initial: PerformanceRangeState = { range: propRange ?? "all" };
+    if (propBounds) {
+      const v = validateTimeBounds(propBounds.from, propBounds.to);
+      if (v.valid) {
+        initial.from = propBounds.from;
+        initial.to = propBounds.to;
+      }
+    }
+    if (syncUrl && typeof window !== "undefined") {
+      const parsed = parsePerformanceRangeUrlParams(window.location.search);
+      // If URL had explicit parameters, prefer them over default
+      if (window.location.search.includes("range=") || window.location.search.includes("window=") || window.location.search.includes("from=")) {
+        initial = parsed;
+      }
+    }
+    return initial;
+  });
+
+  // Sync state if props change
+  useEffect(() => {
+    if (propRange) {
+      dispatch({ type: "SET_RANGE", range: propRange });
+    }
+  }, [propRange]);
+
+  useEffect(() => {
+    if (propBounds) {
+      dispatch({ type: "SET_TIME_BOUNDS", from: propBounds.from, to: propBounds.to });
+    }
+  }, [propBounds?.from, propBounds?.to]);
+
+  // Synchronize range changes with URL state via history.replaceState
+  const commitUrl = useCallback((next: PerformanceRangeState) => {
+    if (!syncUrl || typeof window === "undefined") return;
+    const currentParams = new URLSearchParams(window.location.search);
+    const rangeQs = serializePerformanceRangeUrlParams(next);
+
+    // Remove old range keys
+    currentParams.delete("range");
+    currentParams.delete("window");
+    currentParams.delete("from");
+    currentParams.delete("to");
+
+    if (rangeQs) {
+      const parsedRange = new URLSearchParams(rangeQs);
+      for (const [k, v] of parsedRange.entries()) {
+        currentParams.set(k, v);
+      }
+    }
+
+    const qs = currentParams.toString();
+    const search = qs ? `?${qs}` : "";
+    const newUrl = `${window.location.pathname}${search}${window.location.hash}`;
+
+    if (window.location.search !== search) {
+      window.history.replaceState(window.history.state, "", newUrl);
+    }
+  }, [syncUrl]);
+
+  const selectRange = useCallback((nextRange: PortfolioChartRange) => {
+    dispatch({ type: "SET_RANGE", range: nextRange });
+    const nextState: PerformanceRangeState = { range: nextRange };
+    commitUrl(nextState);
+    onRangeChange?.(nextRange);
+  }, [commitUrl, onRangeChange]);
+
+  // Restore range on back/forward navigation without resetting keyboard focus
+  useEffect(() => {
+    if (!syncUrl || typeof window === "undefined") return;
+
+    const onPopState = () => {
+      // Capture currently focused element before applying restoration
+      const activeEl = document.activeElement as HTMLElement | null;
+      const isFocusedInside = containerRef.current?.contains(activeEl) ?? false;
+      const focusedControlAttr = activeEl?.getAttribute("data-range-key");
+      const focusedId = activeEl?.id;
+
+      const restored = parsePerformanceRangeUrlParams(window.location.search);
+      dispatch({ type: "RESTORE_RANGE", ...restored });
+      onRangeChange?.(restored.range, { from: restored.from, to: restored.to });
+
+      // Restore keyboard focus if it was inside this component
+      if (isFocusedInside && activeEl) {
+        requestAnimationFrame(() => {
+          if (focusedControlAttr) {
+            const el = containerRef.current?.querySelector<HTMLElement>(`[data-range-key="${focusedControlAttr}"]`);
+            el?.focus({ preventScroll: true });
+          } else if (focusedId) {
+            const el = document.getElementById(focusedId);
+            el?.focus({ preventScroll: true });
+          } else if (document.contains(activeEl)) {
+            activeEl.focus({ preventScroll: true });
+          }
+        });
+      }
+    };
+
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [syncUrl, onRangeChange]);
+
+  // Handle keyboard navigation between range buttons
+  const handleRangeKeyDown = useCallback((e: React.KeyboardEvent<HTMLButtonElement>, currentIndex: number) => {
+    let nextIndex = -1;
+    if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+      nextIndex = (currentIndex + 1) % PORTFOLIO_CHART_RANGES.length;
+    } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+      nextIndex = (currentIndex - 1 + PORTFOLIO_CHART_RANGES.length) % PORTFOLIO_CHART_RANGES.length;
+    } else if (e.key === "Home") {
+      nextIndex = 0;
+    } else if (e.key === "End") {
+      nextIndex = PORTFOLIO_CHART_RANGES.length - 1;
+    }
+
+    if (nextIndex >= 0) {
+      e.preventDefault();
+      const nextRange = PORTFOLIO_CHART_RANGES[nextIndex];
+      selectRange(nextRange);
+      const nextBtn = containerRef.current?.querySelector<HTMLElement>(`[data-range-key="${nextRange}"]`);
+      nextBtn?.focus();
+    }
+  }, [selectRange]);
+
   const manifestVerification = useMemo(
     () => (statementManifest ? verifyPortfolioPerformanceManifest(statementManifest) : null),
     [statementManifest],
   );
 
-  const allSeries: ChartSeries[] =
+  const rawSeries: ChartSeries[] =
     series && series.length > 0 ? series : points ? [{ points }] : [];
+  const allSeries: ChartSeries[] = useMemo(
+    () => rawSeries.map((s) => ({ ...s, points: reducePerformancePoints(s.points, rangeState) })),
+    [rawSeries, rangeState],
+  );
   const primaryPoints = allSeries[0]?.points ?? [];
   const primaryCount = primaryPoints.length;
   const invalid =
@@ -224,14 +389,45 @@ export function PerformanceChart({
     );
   }
 
+  // Keyboard reachable range buttons; rendered with the empty state too so a
+  // range with no samples can be left again.
+  const rangeControls = showRangeControls ? (
+      <div className="mb-3 flex items-center justify-between gap-2">
+        <span className="font-mono text-[10px] uppercase tracking-wider text-pv-muted">
+          Range
+        </span>
+        <div className="flex items-center gap-1" role="group" aria-label="Chart range">
+          {PORTFOLIO_CHART_RANGES.map((r, index) => {
+            const active = rangeState.range === r && rangeState.from === undefined && rangeState.to === undefined;
+            return (
+              <button
+                key={r}
+                type="button"
+                data-range-key={r}
+                aria-pressed={active}
+                onClick={() => selectRange(r)}
+                onKeyDown={(e) => handleRangeKeyDown(e, index)}
+                className={`border px-2 py-0.5 font-mono text-[10px] uppercase tracking-wider transition-colors focus:outline focus:outline-2 focus:outline-offset-2 focus:outline-pv-accent ${
+                  active
+                    ? "border-pv-emerald/45 bg-pv-emerald/[0.1] text-pv-text font-semibold"
+                    : "border-pv-ink/[0.12] text-pv-muted hover:border-pv-ink/[0.25] hover:text-pv-text"
+                }`}
+              >
+                {RANGE_LABELS[r]}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+  ) : null;
+
   if (!geometry) {
     return (
-      <div
-        data-state="insufficient-history"
-        className="border border-pv-ink/[0.1] bg-pv-surface/40 px-4 py-12 text-center text-sm text-pv-muted"
-      >
-        {emptyMessage}
-      </div>
+      <figure ref={containerRef} data-state="insufficient-history" className="border border-pv-ink/[0.1] bg-pv-surface/40 p-3">
+        {rangeControls}
+        <div className="px-4 py-12 text-center text-sm text-pv-muted">{emptyMessage}</div>
+      </figure>
     );
   }
 
@@ -283,7 +479,8 @@ export function PerformanceChart({
   const activeDescription = `${formatDay(activePoint.timestamp)}, value ${formatValue(activePoint.value)}, ${formatCoverage(activePoint.coverage)}, observation ${active + 1} of ${count}`;
 
   return (
-    <figure data-state="available" className="border border-pv-ink/[0.1] bg-pv-surface/40 p-3">
+    <figure ref={containerRef} data-state="available" className="border border-pv-ink/[0.1] bg-pv-surface/40 p-3">
+      {rangeControls}
       <svg
         ref={svgRef}
         viewBox={`0 0 ${VIEW_WIDTH} ${VIEW_HEIGHT}`}
