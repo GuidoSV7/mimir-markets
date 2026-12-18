@@ -68,6 +68,8 @@ function parseLimit(raw: string | null): number {
   const n = Number(raw);
   if (!Number.isInteger(n) || n < 1) return DEFAULT_LIMIT;
   return Math.min(n, MAX_LIMIT);
+}
+
 export interface ReasoningFilters {
   track?: string;
   agentId?: string;
@@ -129,6 +131,8 @@ function notFound(): NextResponse {
     status: error.status,
     headers: error.headers,
   });
+}
+
 function invalidRequest(field: string): NextResponse {
   return NextResponse.json(
     { error: "invalid_request", field },

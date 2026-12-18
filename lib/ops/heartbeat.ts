@@ -307,6 +307,7 @@ export async function runWorkerLoop(opts: RunWorkerLoopOptions): Promise<void> {
   if (stopping) {
     log.info(`[${worker}] stopped cleanly`);
   }
+}
 
 /**
  * A cycle summary is a plain object; anything else is not reported as detail.

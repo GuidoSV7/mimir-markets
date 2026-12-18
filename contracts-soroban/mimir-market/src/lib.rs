@@ -1,4 +1,4 @@
-#no_std
+#![no_std]
 /// Mimir market — oracle-settled prediction market on Soroban.
 ///
 /// Port of `contracts/MimirV2.sol`. Stakes are held in a USDC Stellar Asset

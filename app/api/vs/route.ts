@@ -30,6 +30,8 @@ function resolveMaxUpdatedAt(items: Array<Record<string, unknown>>): string | nu
     if (max === null || value > max) max = value;
   }
   return max;
+}
+
 const VALID_STATES = ["open", "active", "resolved", "cancelled"] as const;
 type VsState = (typeof VALID_STATES)[number];
 const VALID_CATEGORY_IDS = new Set(CATEGORIES.map((c) => c.id));
@@ -53,8 +55,10 @@ export function parseVsListParams(searchParams: URLSearchParams):
   const limit = limitValue ? Number(limitValue) : undefined;
   if (cursor !== undefined && (isNaN(cursor) || cursor <= 0)) {
     return { kind: "error", ...apiError("invalid_request", "cursor must be a positive integer", { field: "cursor" }) };
+  }
   if (limit !== undefined && (isNaN(limit) || limit <= 0 || limit > 100)) {
     return { kind: "error", ...apiError("invalid_request", "limit must be between 1 and 100", { field: "limit" }) };
+  }
 
   const categoryRaw = searchParams.get("category");
   const category = categoryRaw ? categoryRaw.trim() : undefined;
@@ -80,9 +84,11 @@ export function parseVsListParams(searchParams: URLSearchParams):
   if (!["newest", "expiring", "updated"].includes(sortRaw)) {
     if (providedSort !== null && providedSort !== "") {
       return { kind: "error", ...apiError("invalid_request", "invalid sort", { field: "sort" }) };
+    }
     sort = "newest";
   } else {
     sort = sortRaw as VsSort;
+  }
 
   return { kind: "ok", params: { forceRefresh, cursor, limit, category, states, creator, sort } };
 }
