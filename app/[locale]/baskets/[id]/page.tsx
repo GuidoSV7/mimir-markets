@@ -11,6 +11,7 @@ import { AddressChip } from "@/components/ui/AddressChip";
 import { isTimeWindow, type TimeWindow } from "@/lib/agents/performance";
 import { buildBasketView, findAnyBasketDefinition, findBasketDefinition } from "@/lib/server/basket-directory";
 import { unitsToUsdc } from "@/lib/usdc";
+import { navSeries } from "@/lib/baskets";
 
 export const dynamic = "force-dynamic";
 
@@ -42,6 +43,7 @@ export default async function BasketDetailPage({
   if (!basket) notFound();
 
   const decided = basket.wins + basket.losses;
+  const chartPoints = navSeries(basket.snapshots, basket.initialNavAtomic);
 
   return (
     <div className="pb-12">
@@ -88,9 +90,9 @@ export default async function BasketDetailPage({
             NAV curve
           </h3>
           <PerformanceChart
-            points={basket.snapshots.map((snapshot) => ({
-              timestamp: snapshot.timestamp,
-              value: unitsToUsdc(snapshot.navAtomic),
+            points={chartPoints.map((point) => ({
+              timestamp: point.timestamp,
+              value: unitsToUsdc(point.navAtomic),
             }))}
             baseline={unitsToUsdc(basket.initialNavAtomic)}
             label={`${definition.name} NAV`}

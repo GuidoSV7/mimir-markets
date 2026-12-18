@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { dailyReturnPoints, type BasketAgentResult } from "../../lib/baskets";
+import {
+  dailyReturnPoints,
+  navSeries,
+  simulateVirtualBasket,
+  VIRTUAL_BASKET_INITIAL_NAV_ATOMIC,
+  type BasketAgentResult,
+  type BasketAgentWeight,
+} from "../../lib/baskets";
 
 const DAY = 86_400_000;
 const DAY_ONE = 3 * DAY;
@@ -78,4 +85,39 @@ test("members are reported separately on the same day", () => {
 
 test("an empty history is an empty curve, not a crash", () => {
   assert.deepEqual(dailyReturnPoints([]), []);
+});
+
+const WEIGHTS: BasketAgentWeight[] = [
+  { agentId: "alpha", weightBps: 5_000, category: "council", mode: "pool" },
+  { agentId: "beta", weightBps: 5_000, category: "council", mode: "pool" },
+];
+
+test("nav series is empty with no snapshots", () => {
+  assert.deepEqual(navSeries([]), []);
+});
+
+test("nav series starts at 100 and tracks the simulated NAV", () => {
+  const points = dailyReturnPoints([
+    result({ agentId: "alpha", settledAt: DAY_ONE, pnlAtomic: 2_000_000n, stakeAtomic: 2_000_000n }),
+    result({ agentId: "beta", settledAt: DAY_ONE, pnlAtomic: -2_000_000n, stakeAtomic: 2_000_000n }),
+  ]);
+  const snapshots = simulateVirtualBasket(WEIGHTS, points);
+  const series = navSeries(snapshots);
+  assert.equal(series.length, snapshots.length + 1, "one leading initial point");
+  assert.equal(series[0].index, 100, "chart starts flat");
+  assert.equal(series[0].navAtomic, Number(VIRTUAL_BASKET_INITIAL_NAV_ATOMIC));
+  assert.equal(series[1].navAtomic, Number(snapshots[0].navAtomic));
+  assert.ok(series[1].timestamp >= series[0].timestamp, "chronological");
+});
+
+test("nav series is sorted even when snapshots arrive out of order", () => {
+  const snapshots = [
+    { timestamp: DAY_ONE + DAY, navAtomic: 1_100_000_000n, drawdownBps: 0 },
+    { timestamp: DAY_ONE, navAtomic: 1_050_000_000n, drawdownBps: 0 },
+  ];
+  const series = navSeries(snapshots);
+  assert.equal(series.length, 3);
+  assert.ok(series[1].timestamp < series[2].timestamp);
+  assert.equal(series[1].navAtomic, 1_050_000_000);
+  assert.equal(series[2].navAtomic, 1_100_000_000);
 });
