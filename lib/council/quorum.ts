@@ -161,6 +161,12 @@ export interface VoteAttemptInput {
   ageMs?: number;
   /** Responses older than this are stale (optional). */
   maxAgeMs?: number;
+  /**
+   * Optional arrival/delivery identity for this vote attempt (e.g. request id,
+   * trace id, or receipt id). Preserved on the accepted ballot entry so
+   * deduplicated retries reference the original arrival identity.
+   */
+  arrivalId?: string;
 }
 
 export interface ClassifiedVote {
@@ -179,6 +185,29 @@ export interface ClassifiedVote {
   recordedAtMs?: number;
   /** Optional epoch ms when this vote was altered. */
   alteredAtMs?: number;
+  /** Arrival/delivery identity of this vote attempt, when supplied. */
+  arrivalId?: string;
+  /**
+   * For `duplicated` votes, the arrival identity of the original accepted
+   * vote for the same persona slug, when known.
+   */
+  originalArrivalId?: string;
+  /**
+   * For `duplicated` votes, true when the duplicate disagreed with the
+   * original accepted vote's verdict or confidence.
+   */
+  conflict?: boolean;
+}
+
+export interface DuplicateVoteConflict {
+  slug: string;
+  originalArrivalId?: string;
+  duplicateArrivalId?: string;
+  originalVerdict?: Verdict;
+  duplicateVerdict?: Verdict;
+  originalConfidence?: number;
+  duplicateConfidence?: number;
+  reason: string;
 }
 
 export interface CommittedBallotVote {
@@ -301,6 +330,8 @@ export interface QuorumEvaluation {
   acceptedSlugs: string[];
   /** Valid votes in ballot order (duplicates / rejects excluded). */
   ballot: ClassifiedVote[];
+  /** Explicit inconsistencies where a duplicate vote conflicted with the original accepted vote. */
+  conflicts: DuplicateVoteConflict[];
   /** Present when a versioned council ballot commitment was verified or sealed. */
   commitment?: CouncilBallotCommitment;
   /** True when commitment verification passed; false when rejected. */
@@ -456,6 +487,8 @@ function attachVoteMetadata(base: ClassifiedVote, input: VoteAttemptInput): Clas
   if (input.alteredAtMs !== undefined) {
     out.alteredAtMs = input.alteredAtMs;
   }
+  const arrivalId = typeof input.arrivalId === "string" ? input.arrivalId.trim() : "";
+  if (arrivalId) out.arrivalId = arrivalId;
   return out;
 }
 
@@ -700,38 +733,68 @@ export function classifyVoteAttempt(input: VoteAttemptInput): ClassifiedVote {
 }
 
 /**
- * Fold classified attempts into a ballot: first valid vote per slug wins;
- * later attempts for the same slug are marked duplicated and dropped.
+ * Fold classified attempts into a ballot: first valid vote per slug wins and
+ * its original arrival identity is preserved.
+ *
+ * - Identical retries (same verdict and confidence) are deduplicated
+ *   idempotently and reference the original arrival identity.
+ * - Conflicting duplicates (different verdict or confidence) are rejected as
+ *   duplicated and surfaced as explicit inconsistencies in `conflicts`.
  */
 export function buildBallot(classified: ClassifiedVote[]): {
   ballot: ClassifiedVote[];
   rejected: ClassifiedVote[];
+  conflicts: DuplicateVoteConflict[];
 } {
-  const seen = new Set<string>();
+  const acceptedBySlug = new Map<string, ClassifiedVote>();
   const ballot: ClassifiedVote[] = [];
   const rejected: ClassifiedVote[] = [];
+  const conflicts: DuplicateVoteConflict[] = [];
 
   for (const vote of classified) {
     if (vote.disposition !== "valid") {
       rejected.push(vote);
       continue;
     }
-    if (seen.has(vote.slug)) {
+    const original = acceptedBySlug.get(vote.slug);
+    if (original) {
+      const isConflict =
+        vote.verdict !== original.verdict || vote.confidence !== original.confidence;
+      const originalRef = original.arrivalId ? ` (arrival '${original.arrivalId}')` : "";
+      const reason = isConflict
+        ? `conflicting duplicate vote for persona '${vote.slug}': original ${original.verdict}(${original.confidence})${originalRef} vs duplicate ${vote.verdict}(${vote.confidence})${vote.arrivalId ? ` (arrival '${vote.arrivalId}')` : ""}`
+        : `duplicate vote for persona '${vote.slug}' (idempotent retry${original.arrivalId ? ` of arrival '${original.arrivalId}'` : ""})`;
+
+      if (isConflict) {
+        conflicts.push({
+          slug: vote.slug,
+          ...(original.arrivalId ? { originalArrivalId: original.arrivalId } : {}),
+          ...(vote.arrivalId ? { duplicateArrivalId: vote.arrivalId } : {}),
+          originalVerdict: original.verdict,
+          duplicateVerdict: vote.verdict,
+          originalConfidence: original.confidence,
+          duplicateConfidence: vote.confidence,
+          reason,
+        });
+      }
+
       rejected.push({
         ...vote,
         disposition: "duplicated",
-        reason: `duplicate vote for persona '${vote.slug}'`,
+        reason,
         decisive: false,
         verdict: undefined,
         confidence: undefined,
+        ...(original.arrivalId ? { originalArrivalId: original.arrivalId } : {}),
+        conflict: isConflict,
       });
       continue;
     }
-    seen.add(vote.slug);
+    acceptedBySlug.set(vote.slug, vote);
     ballot.push(vote);
   }
 
-  return { ballot, rejected };
+  return { ballot, rejected, conflicts };
 }
 
 function countDispositions(
@@ -1490,6 +1553,7 @@ export function evaluateQuorum(
       reason: "claim is cancelled — council settlement aborted",
       acceptedSlugs: [],
       ballot: [],
+      conflicts: [],
     };
   }
 
@@ -1504,6 +1568,7 @@ export function evaluateQuorum(
       reason: "claim is already resolved — council pass is stale",
       acceptedSlugs: [],
       ballot: [],
+      conflicts: [],
     };
   }
 
@@ -1518,6 +1583,7 @@ export function evaluateQuorum(
       reason: "claim is paused — council settlement aborted",
       acceptedSlugs: [],
       ballot: [],
+      conflicts: [],
     };
   }
 
@@ -1532,6 +1598,7 @@ export function evaluateQuorum(
       reason: `invalid COUNCIL_QUORUM value: ${String(quorumRaw)}`,
       acceptedSlugs: [],
       ballot: [],
+      conflicts: [],
     };
   }
 
@@ -1563,6 +1630,7 @@ export function evaluateQuorum(
         reason: `ballot commitment rejected (${verification.reason ?? "ballot_altered"}): ${verification.detail}`,
         acceptedSlugs: [],
         ballot: [],
+        conflicts: [],
         commitment: opts.commitment,
         commitmentValid: false,
         commitmentFailureReason: verification.reason ?? "ballot_altered",
@@ -1602,13 +1670,14 @@ export function evaluateQuorum(
         reason: `ballot commitment rejected (${failureReason}): ${detail}`,
         acceptedSlugs: [],
         ballot: [],
+        conflicts: [],
         commitmentValid: false,
         commitmentFailureReason: failureReason,
       };
     }
   }
 
-  const { ballot, rejected } = buildBallot(attempts);
+  const { ballot, rejected, conflicts } = buildBallot(attempts);
   const all = [...ballot, ...rejected];
   const dispositions = countDispositions(all);
   const decisive = ballot.filter((v) => v.decisive);
@@ -1630,6 +1699,7 @@ export function evaluateQuorum(
       reason: `quorum met: ${decisiveCount}/${quorum} decisive votes`,
       acceptedSlugs,
       ballot,
+      conflicts,
       ...commitmentProps,
     };
   }
@@ -1656,6 +1726,7 @@ export function evaluateQuorum(
     reason: reasonParts.join("; "),
     acceptedSlugs,
     ballot,
+    conflicts,
     ...commitmentProps,
   };
 }
