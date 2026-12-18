@@ -18,6 +18,7 @@
  *     and zero PII/user addresses ever leak in this surface.
  */
 
+import type { ObservationFreshness } from "@/lib/api/schema";
 import {
   DEFAULT_MANIFEST_RELATIVE,
   parseArtifactManifest,
@@ -126,6 +127,8 @@ export interface ConfigurationStatus {
 }
 
 export interface OperationalStatusReport {
+  /** Shared observation-freshness block (see lib/api/schema.ts). */
+  observation?: ObservationFreshness;
   status: OperationalStatusLevel;
   mode: OperationalMode;
   summary: string;

@@ -1,4 +1,5 @@
 import { authorizeRequest } from "@/lib/api/policy";
+import { observationFreshness } from "@/lib/api/schema";
 import { NextResponse } from "next/server";
 
 import { beat } from "@/lib/ops/heartbeat";
@@ -53,6 +54,7 @@ export async function GET(request: Request) {
 
   try {
     const summary = await reconcileVsIndex();
+    const observedAt = new Date().toISOString();
     await beat("sync", { intervalSec: SYNC_INTERVAL_SEC });
 
     return NextResponse.json(
@@ -62,6 +64,8 @@ export async function GET(request: Request) {
         stateChanges: summary.stateChanges,
         corrected: summary.corrected,
         inconsistencies: summary.inconsistencies,
+        // ReconcileResult carries no trusted ledger or gap list, so those stay empty.
+        freshness: observationFreshness({ observedAt }),
       },
       {
         headers: {

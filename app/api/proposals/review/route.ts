@@ -50,6 +50,32 @@ export const runtime = "nodejs";
 
 const ROUTE = "/api/proposals/review";
 
+/**
+ * Normalize a freshness input into the shared observation-freshness shape
+ * (see lib/api/schema.ts). Invalid ledgers and timestamps collapse to null and
+ * gaps are coerced to a clean string array.
+ */
+function buildObservationFreshness(input: {
+  trustedLedger?: unknown;
+  observedAt?: unknown;
+  knownGaps?: unknown;
+} | null | undefined): { trustedLedger: number | null; observedAt: string | null; knownGaps: string[] } {
+  const ledger = input?.trustedLedger;
+  const trustedLedger =
+    typeof ledger === "number" && Number.isInteger(ledger) && ledger >= 0 ? ledger : null;
+  let observedAt: string | null = null;
+  const at = input?.observedAt;
+  if (typeof at === "string" && at !== "" && !Number.isNaN(Date.parse(at))) {
+    observedAt = new Date(at).toISOString();
+  } else if (at instanceof Date && !Number.isNaN(at.getTime())) {
+    observedAt = at.toISOString();
+  }
+  const knownGaps = Array.isArray(input?.knownGaps)
+    ? (input!.knownGaps as unknown[]).filter((g): g is string => typeof g === "string" && g !== "")
+    : [];
+  return { trustedLedger, observedAt, knownGaps };
+}
+
 function json(data: unknown, status = 200): NextResponse {
   return NextResponse.json(data, { status });
 }
@@ -288,6 +314,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       offset: result.offset,
       policyRevision: result.policyRevision,
       evaluatedAtUtc: result.evaluatedAtUtc,
+      freshness: buildObservationFreshness((result as { freshness?: unknown }).freshness as never),
     });
   } catch (err) {
     console.error("[proposals/review] GET error:", err);
