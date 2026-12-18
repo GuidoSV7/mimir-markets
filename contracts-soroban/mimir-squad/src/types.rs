@@ -128,6 +128,24 @@ pub struct SettlementManifest {
 
 // ── Errors ───────────────────────────────────────────────────────────────────
 
+/// Storage schema version of the squad pool contract, exposed to indexers so
+/// they can refuse to interpret storage written under an unsupported layout.
+/// Bump only together with a storage migration.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// Lowest schema version an indexer built against this descriptor will accept.
+pub const MIN_SUPPORTED_SCHEMA_VERSION: u32 = 1;
+
+/// Bounded compatibility descriptor returned to indexers.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SchemaDescriptor {
+    pub schema_version: u32,
+    pub min_supported_version: u32,
+    /// Decimals of the atomic USDC unit every amount in storage is denominated in.
+    pub usdc_decimals: u32,
+}
+
 #[contracterror]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 #[repr(u32)]
@@ -196,4 +214,7 @@ pub enum Error {
     /// A squad withdrawal was refused because the pool is in a state that does
     /// not permit withdrawals (e.g. resolved or cancelled).
     IncompatibleState = 39,
+    /// A client requested a schema interpretation this contract does not
+    /// support. Rejected rather than silently misread.
+    UnsupportedSchemaVersion = 40,
 }

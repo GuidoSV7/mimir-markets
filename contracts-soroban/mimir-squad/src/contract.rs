@@ -7,8 +7,9 @@ use crate::escrow;
 use crate::pool;
 use crate::storage;
 use crate::types::{
-    ClaimResult, Error, Market, PendingOracle, SquadLimits, MAX_BATCH_SIZE, MAX_DURATION,
-    MAX_FEE_BPS, MAX_QUESTION_BYTES, MIN_DURATION,
+    ClaimResult, Error, Market, PendingOracle, SchemaDescriptor, SquadLimits, MAX_BATCH_SIZE,
+    MAX_DURATION, MAX_FEE_BPS, MAX_QUESTION_BYTES, MIN_DURATION, MIN_SUPPORTED_SCHEMA_VERSION,
+    SCHEMA_VERSION,
 };
 
 #[contract]
@@ -183,6 +184,30 @@ impl MimirSquad {
 
     pub fn get_oracle(env: Env) -> Result<Address, Error> {
         storage::oracle(&env)
+    }
+
+    /// Storage schema version for indexers.
+    pub fn get_schema_version(_env: Env) -> u32 {
+        SCHEMA_VERSION
+    }
+
+    /// Bounded compatibility descriptor for indexers.
+    pub fn get_schema_descriptor(_env: Env) -> SchemaDescriptor {
+        SchemaDescriptor {
+            schema_version: SCHEMA_VERSION,
+            min_supported_version: MIN_SUPPORTED_SCHEMA_VERSION,
+            usdc_decimals: 7,
+        }
+    }
+
+    /// Returns `Ok(())` only when `required` is a supported schema version;
+    /// any other interpretation is rejected with `UnsupportedSchemaVersion`.
+    pub fn require_schema_version(_env: Env, required: u32) -> Result<(), Error> {
+        if (MIN_SUPPORTED_SCHEMA_VERSION..=SCHEMA_VERSION).contains(&required) {
+            Ok(())
+        } else {
+            Err(Error::UnsupportedSchemaVersion)
+        }
     }
 
     /// Queue an oracle rotation; the current oracle must authorize.
