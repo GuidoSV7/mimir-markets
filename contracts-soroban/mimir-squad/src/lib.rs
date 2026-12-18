@@ -1,13 +1,13 @@
-#![no_std]
+#no_std
 //! Mimir squad — two-sided USDC pool on Soroban.
-//!
-//! Port of `contracts/MimirSquad.sol`. Shares equal deposited atomic units and
-//! captains have no economic privilege. Settlement is pull-based per participant,
-//! fees are charged on profit only, and the last winner to claim absorbs the
-//! remaining escrow so truncation dust is never stranded.
-//!
-//! Deliberate deviations from the Solidity original are marked
-//! `DEVIATION FROM SOLIDITY` at the point they occur.
+///
+/// Port of `contracts/MimirSquad.sol`. Shares equal deposited atomic units and
+/// captains have no economic privilege. Settlement is pull-based per participant,
+/// fees are charged on profit only, and the last winner to claim absorbs the
+/// remaining escrow so truncation dust is never stranded.
+///
+/// Deliberate deviations from the Solidity original are marked
+/// `DEVIATION FROM SOLIDITY` at the point they occur.
 
 mod escrow;
 pub mod events;
@@ -28,6 +28,8 @@ mod test_decimals;
 mod test_dust_isolation;
 #[cfg(test)]
 mod test_fee_rounding;
+#[cfg(test)]
+mod test_fee_recipient_rotation;
 #[cfg(test)]
 mod test_frozen_payouts;
 #[cfg(test)]
