@@ -38,7 +38,7 @@ export const SOURCE_INJECTION_HINTS: RegExp[] = [
 
 /**
  * Wrap untrusted content in a labeled block that its own text cannot escape.
- * Any literal `<untrusted …>` / `</untrusted>` inside the content is removed so
+ * Any literal `<untrusted … > / `</untrusted>` inside the content is removed so
  * an attacker can't close the block early and inject trusted-looking text.
  */
 export function fenceUntrusted(label: string, content: unknown): string {
