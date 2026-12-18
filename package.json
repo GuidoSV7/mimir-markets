@@ -57,6 +57,7 @@
     "oracle:challenge": "AUTO_CHALLENGE=1 tsx --env-file-if-exists=.env.local agents/oracle/index.ts",
     "market-creator": "tsx --env-file-if-exists=.env.local agents/market-creator/index.ts",
     "council": "tsx --env-file-if-exists=.env.local agents/council/index.ts",
+    "report:council-independence": "tsx scripts/report-council-independence.ts",
     "sync": "tsx --env-file-if-exists=.env.local agents/sync/index.ts",
     "traders": "tsx --env-file-if-exists=.env.local agents/traders/index.ts",
     "workers": "concurrently --names oracle,creator,council,sync,traders --kill-others-on-fail -c blue,magenta,green,cyan,yellow \"npm:oracle\" \"npm:market-creator\" \"npm:council\" \"npm:sync\" \"npm:traders\"",

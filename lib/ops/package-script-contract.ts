@@ -305,6 +305,11 @@ export const REVIEWED_PACKAGE_SCRIPTS: Readonly<Record<string, ReviewedScriptSpe
     category: "worker",
     supportsArgForwarding: true,
   },
+  "report:council-independence": {
+    command: "tsx scripts/report-council-independence.ts",
+    category: "ops",
+    supportsArgForwarding: true,
+  },
   sync: {
     command: "tsx --env-file-if-exists=.env.local agents/sync/index.ts",
     category: "worker",

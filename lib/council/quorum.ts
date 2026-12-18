@@ -28,6 +28,26 @@
 
 import { createHash } from "node:crypto";
 import { isVerdict, type Verdict } from "../verdict";
+import {
+  evaluateQuorumIndependence,
+  type QuorumIndependenceEvaluation,
+  type QuorumIndependenceConfig,
+} from "./independence";
+
+export {
+  buildCouncilIndependenceReport,
+  evaluateQuorumIndependence,
+  formatCouncilIndependenceReport,
+  INSTITUTIONAL_INDEPENDENCE_DISCLAIMER,
+  type CouncilIndependenceReport,
+  type CouncilIndependenceSummary,
+  type IndependenceGroupings,
+  type CorrelationCluster,
+  type IndependenceAssumption,
+  type PersonaIndependenceProfile,
+  type QuorumIndependenceEvaluation,
+  type QuorumIndependenceConfig,
+} from "./independence";
 
 /** Claim lifecycle states the quorum gate cares about. */
 export type ClaimSettleState = "open" | "active" | "resolved" | "cancelled" | "paused" | "expired";
@@ -344,6 +364,9 @@ export interface QuorumEvaluationOptions extends BuildBallotOptions {
   ballotDeadlineMs?: number;
   /** Reference timestamp in ms (defaults to Date.now()). */
   nowMs?: number;
+  /** Attach an operator independence assessment of the decisive ballot. */
+  checkIndependence?: boolean;
+  independenceConfig?: QuorumIndependenceConfig;
   /** Pre-sealed ballot commitment verified before outcome evaluation. */
   commitment?: CouncilBallotCommitment;
   /** Expected claim id verified against `commitment` or used to seal one. */
@@ -378,6 +401,8 @@ export interface QuorumEvaluation {
   commitmentValid?: boolean;
   /** Typed failure reason when `action === "abort_invalid_commitment"`. */
   commitmentFailureReason?: BallotCommitmentFailureReason;
+  /** Optional operator independence assessment of the decisive ballot. */
+  independence?: QuorumIndependenceEvaluation;
 }
 
 const EMPTY_DISPOSITIONS = (): Record<VoteDisposition, number> => ({
@@ -1836,6 +1861,9 @@ export function evaluateQuorum(
     verifiedCommitment !== undefined
       ? { commitment: verifiedCommitment, commitmentValid: true }
       : {};
+  const independence = opts?.checkIndependence
+    ? evaluateQuorumIndependence(ballot, undefined, { quorum, ...opts.independenceConfig })
+    : undefined;
 
   if (decisiveCount >= quorum) {
     return {
@@ -1850,6 +1878,7 @@ export function evaluateQuorum(
       ballot,
       conflicts,
       ...commitmentProps,
+      ...(independence ? { independence } : {}),
     };
   }
 
@@ -1879,6 +1908,7 @@ export function evaluateQuorum(
     ballot,
     conflicts,
     ...commitmentProps,
+    ...(independence ? { independence } : {}),
   };
 }
 
