@@ -23,6 +23,7 @@
  *      TRADER_POLL_JITTER_MS=90000     (± spread per cycle, default 10%; 0 = fixed)
  *      TRADER_MAX_STAKES_PER_CYCLE=1   (stakes per trader per cycle)
  *      TRADER_DRY_RUN=1                (decide and log, stake nothing, spend nothing)
+ *      TRADER_STATE_DIR=.mimir/traders (durable state directory for consumed signals)
  */
 
 // Groq for the traders regardless of what the rest of the fleet uses: their whole
@@ -30,6 +31,7 @@
 process.env.LLM_PROVIDER = "groq";
 
 import { randomUUID } from "node:crypto";
+import path from "node:path";
 
 import { challengeClaim } from "../../lib/contract";
 import { INJECTION_GUARD, fenceUntrusted } from "../../lib/prompt-safety";
@@ -56,7 +58,13 @@ import { AUTHORITY_LEVELS, defaultLimits, REGISTRY_SCHEMA_VERSION, type AgentRec
 import { loadAgent, saveAgent } from "../../lib/agents/store";
 import { getClaimsByFilter, getChallengersByClaimId } from "../../lib/db";
 import { TRADER_PERSONAS, isTraderVerdict, shouldStake, type TraderPersona, type TraderVerdict } from "./personas";
-import { filterJoinableClaims, shouldBuySecondOpinion } from "./policy";
+import {
+  FileSignalConsumptionStore,
+  buildSignalIdentity,
+  filterJoinableClaims,
+  shouldBuySecondOpinion,
+  type SignalConsumptionStore,
+} from "./policy";
 
 const POLL_INTERVAL_MS = Number(process.env.TRADER_POLL_INTERVAL_MS ?? "900000");
 // ± around each cycle; unset = 10% of the interval, 0 = fixed scheduling.
@@ -64,6 +72,15 @@ const POLL_JITTER_MS = resolvePollJitterMs(POLL_INTERVAL_MS, process.env.TRADER_
 const MAX_STAKES_PER_CYCLE = Number(process.env.TRADER_MAX_STAKES_PER_CYCLE ?? "1");
 const MAX_PAID_READS_PER_CYCLE = Number(process.env.TRADER_MAX_PAID_READS_PER_CYCLE ?? "3");
 const DRY_RUN = process.env.TRADER_DRY_RUN === "1";
+const TRADER_STATE_DIR = path.resolve(process.env.TRADER_STATE_DIR?.trim() || ".mimir/traders");
+
+let cachedSignalStore: SignalConsumptionStore | null = null;
+function getSignalStore(): SignalConsumptionStore {
+  if (!cachedSignalStore) {
+    cachedSignalStore = new FileSignalConsumptionStore(path.join(TRADER_STATE_DIR, "consumed-signals.json"));
+  }
+  return cachedSignalStore;
+}
 /**
  * Where to buy a second opinion. Agents paying agents is the point of x402 here:
  * the trader spends real USDC, the oracle earns it, and the revenue ledger records
@@ -239,12 +256,24 @@ Reply with JSON only:
 async function buyOracleOpinion(
   wallet: AgentWallet,
   claim: { question: string | null; creator_position: string | null; counter_position: string | null; resolution_url: string | null; settlement_rule: string | null },
+  signalContext?: { signalId: string; consumedSignals: SignalConsumptionStore },
 ): Promise<string | null> {
   if (DRY_RUN) {
     console.log(`[traders]   DRY_RUN — skipping paid oracle read (${PRICES.oracle} USDC)`);
     return null;
   }
-  if (!shouldBuySecondOpinion({ buySecondOpinion: BUY_SECOND_OPINION, mimirUrl: MIMIR_URL, dryRun: DRY_RUN, claim })) return null;
+  if (
+    !shouldBuySecondOpinion({
+      buySecondOpinion: BUY_SECOND_OPINION,
+      mimirUrl: MIMIR_URL,
+      dryRun: DRY_RUN,
+      claim,
+      signalId: signalContext?.signalId,
+      consumedSignals: signalContext?.consumedSignals,
+    })
+  ) {
+    return null;
+  }
 
   try {
     const { response, payment } = await fetchWithBudget(
@@ -368,13 +397,19 @@ async function runTrader(persona: TraderPersona): Promise<void> {
   const todayStaked = sumTodayStake(await gatherWalletStakes(wallet), wallet.address);
   const maxDaily = record.limits.maxDailyExposureUsdc;
 
+  const signalStore = getSignalStore();
   let staked = 0;
   let paidReads = 0;
   for (const claim of joinable) {
     if (staked >= MAX_STAKES_PER_CYCLE) break;
+    const signalId = buildSignalIdentity(persona.agentId, claim.id);
+    if (signalStore.isConsumed(signalId)) {
+      console.log(`[traders]   #${claim.id} signal ${signalId} already consumed — skipping quote purchase`);
+      continue;
+    }
     let secondOpinion: string | null = null;
     if (canBuyPaidRead(paidReads, MAX_PAID_READS_PER_CYCLE)) {
-      secondOpinion = await buyOracleOpinion(wallet, claim);
+      secondOpinion = await buyOracleOpinion(wallet, claim, { signalId, consumedSignals: signalStore });
       if (!secondOpinion) {
         console.log(`[traders]   ✗ #${claim.id} skipped (stale oracle data)`);
         continue;
@@ -385,7 +420,12 @@ async function runTrader(persona: TraderPersona): Promise<void> {
     preflightReport(persona, claim.id, decision, balances);
     const take = shouldStake(decision.verdict, decision.confidence, persona);
     console.log(`[traders]   #${claim.id} ${decision.verdict} ${decision.confidence}% ${take ? "→ STAKE" : "→ pass (rejected risk policy)"} · ${decision.reasoning.slice(0, 90)}`);
-    if (!take) continue;
+    if (!take) {
+      if (!DRY_RUN) {
+        signalStore.markConsumed(signalId, decision.verdict);
+      }
+      continue;
+    }
     const projected = todayStaked + (staked + 1) * persona.stakeUsdc;
     if (projected > maxDaily) {
       console.log(
@@ -407,6 +447,7 @@ async function runTrader(persona: TraderPersona): Promise<void> {
       });
       const result = rawResult as { txHash: string; explorerUrl?: string } | undefined;
       if (!result) continue;
+      signalStore.markConsumed(signalId, "STAKED");
       console.log(
         `[traders]   ✓ staked ${persona.stakeUsdc} USDC on #${claim.id} — ${result.explorerUrl ?? result.txHash}`,
       );
