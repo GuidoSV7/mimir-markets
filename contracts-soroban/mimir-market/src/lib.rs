@@ -57,3 +57,5 @@ mod test_oracle_timelock;
 mod test_budgets;
 #[cfg(test)]
 mod test_resolution_expiration_policy;
+#[cfg(test)]
+mod test_fee_policy_compat;
