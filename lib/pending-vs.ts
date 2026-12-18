@@ -20,8 +20,9 @@ function readAll(): PendingVS[] {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return [];
     const items: PendingVS[] = JSON.parse(raw);
+    if (!Array.isArray(items)) return [];
     const now = Date.now();
-    return items.filter((i) => now - i.createdAtMs < MAX_AGE_MS);
+    return items.filter((a) => now - a.createdAtMs < MAX_AGE_MS);
   } catch {
     return [];
   }
