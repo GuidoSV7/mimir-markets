@@ -332,3 +332,44 @@ export function dailyReturnPoints(results: readonly BasketAgentResult[]): Basket
   }
   return points;
 }
+
+/** Minimum per-market amount in USDC that a follower can set. */
+export const PER_MARKET_MIN_USDC = 1;
+
+/** Maximum per-market amount in USDC that a follower can set. */
+export const PER_MARKET_MAX_USDC = 100;
+
+export type PerMarketParseResult =
+  | { ok: true; value: number }
+  | { ok: false; error: string };
+
+/**
+ * Parse the raw string from the per-market input into a valid USDC amount.
+ *
+ * The input keeps the raw string in state while editing so the field can be
+ * cleared and retyped freely; this helper is the single source of truth for
+ * whether the current value is acceptable and what error to show if not.
+ */
+export function parsePerMarketUsdc(raw: string): PerMarketParseResult {
+  const trimmed = raw.trim();
+  if (trimmed === "") {
+    return {
+      ok: false,
+      error: `Enter an amount between ${PER_MARKET_MIN_USDC} and ${PER_MARKET_MAX_USDC} USDC.`,
+    };
+  }
+  const n = Number(trimmed);
+  if (!Number.isFinite(n)) {
+    return { ok: false, error: "Enter a valid number." };
+  }
+  if (!Number.isInteger(n)) {
+    return { ok: false, error: "Use a whole number of USDC." };
+  }
+  if (n < PER_MARKET_MIN_USDC || n > PER_MARKET_MAX_USDC) {
+    return {
+      ok: false,
+      error: `Enter an amount between ${PER_MARKET_MIN_USDC} and ${PER_MARKET_MAX_USDC} USDC.`,
+    };
+  }
+  return { ok: true, value: n };
+}
