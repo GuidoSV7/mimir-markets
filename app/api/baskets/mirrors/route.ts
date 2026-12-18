@@ -17,7 +17,7 @@ import { apiError } from "@/lib/api/errors";
 import { clientIpFrom } from "@/lib/api/origin";
 import { authorizeRequest } from "@/lib/api/policy";
 import { listBasketSubscriptions } from "@/lib/db";
-import { pendingMirrorsFor, previewFollowerMirror, previewFollowerMirrors } from "@/lib/server/mirror-queue";
+import { classifyMirrorsFor, previewFollowerMirror, previewFollowerMirrors } from "@/lib/server/mirror-queue";
 import { parseAddressParam } from "@/lib/server/api-validation";
 
 export const dynamic = "force-dynamic";
@@ -53,21 +53,21 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  const [mirrors, subscriptions] = await Promise.all([
-    pendingMirrorsFor(subscriber).catch(() => []),
+  const [queue, subscriptions] = await Promise.all([
+    classifyMirrorsFor(subscriber).catch(() => ({ pending: [], ineligible: [] })),
     listBasketSubscriptions(subscriber).catch(() => []),
   ]);
 
   if (includePreviews) {
     const previews = await previewFollowerMirrors({ subscriber }).catch(() => []);
     return NextResponse.json(
-      { mirrors, following: subscriptions, previews },
+      { mirrors: queue.pending, ineligible: queue.ineligible, following: subscriptions, previews },
       { headers: { "cache-control": "no-store" } },
     );
   }
 
   return NextResponse.json(
-    { mirrors, following: subscriptions },
+    { mirrors: queue.pending, ineligible: queue.ineligible, following: subscriptions },
     { headers: { "cache-control": "no-store" } },
   );
 }

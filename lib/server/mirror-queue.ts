@@ -68,6 +68,11 @@ export interface MirrorQueueDependencies {
     market_type?: string | null;
   }>>;
   listChallengers: (claimId: number) => Promise<Array<{ address: string; stake: number; stakeAtomic?: string | bigint }>>;
+  /**
+   * Recently resolved claims, used to explain why a suggestion disappeared
+   * (`closed_market`). Optional so existing callers and fixtures keep working.
+   */
+  listClosedClaims?: () => Promise<Array<{ id: number; question?: string | null; deadline: number; creator?: string | null }>>;
   listFollowerPositions?: (wallet: string) => Promise<FollowerPosition[]>;
 }
 
@@ -78,7 +83,51 @@ const defaultDependencies: MirrorQueueDependencies = {
   listOpenClaims: () =>
     getClaimsByFilter({ states: ["open", "active"], orderBy: "deadline_asc", limit: 50 }),
   listChallengers: (claimId) => getChallengersByClaimId(claimId),
+  listClosedClaims: () =>
+    getClaimsByFilter({ states: ["resolved", "settled"], orderBy: "deadline_desc", limit: 50 }),
 };
+
+/**
+ * Why a mirror suggestion is no longer actionable.
+ *
+ * - `closed_market`     — the claim resolved, or its deadline is too close to stake.
+ * - `already_mirrored`  — the subscriber already holds a position on the claim.
+ * - `stale_composition` — the basket member behind the signal is no longer in
+ *                         the agent directory.
+ */
+export type MirrorIneligibilityReason = "closed_market" | "already_mirrored" | "stale_composition";
+
+/** A suggestion that is no longer actionable, kept so the UI can say why. */
+export interface IneligibleMirror {
+  reason: MirrorIneligibilityReason;
+  basketId: string;
+  basketName: string;
+  claimId: number;
+  question: string;
+  /** The member whose original position this was. Absent for stale_composition. */
+  agentId?: string;
+  agentName?: string;
+  /** The member's original stake in atomic USDC (7 decimals), when known. */
+  memberStakeAtomic?: string;
+  deadline: number;
+}
+
+export interface MirrorEligibilityResult {
+  /** Suggestions the subscriber can still act on, sorted by deadline ascending. */
+  pending: PendingMirror[];
+  /** Suggestions that are no longer actionable, with an explicit reason. */
+  ineligible: IneligibleMirror[];
+}
+
+function stakeAtomicOf(position: { stake: number; stakeAtomic?: string | bigint }): string | undefined {
+  try {
+    return position.stakeAtomic !== undefined
+      ? toUsdcAtomic(typeof position.stakeAtomic === "bigint" ? position.stakeAtomic : BigInt(position.stakeAtomic)).toString()
+      : toUsdcAtomic(position.stake).toString();
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * Mirrors still open to a subscriber.
@@ -92,45 +141,108 @@ export async function pendingMirrorsFor(
   perMarketUsdc: Record<string, number> = {},
   dependencies: MirrorQueueDependencies = defaultDependencies,
 ): Promise<PendingMirror[]> {
+  return (await classifyMirrorsFor(subscriber, perMarketUsdc, dependencies)).pending;
+}
+
+/**
+ * Pending mirrors plus suggestions that are no longer actionable, each with an
+ * explicit reason, so a suggestion never silently disappears.
+ */
+export async function classifyMirrorsFor(
+  subscriber: string,
+  perMarketUsdc: Record<string, number> = {},
+  dependencies: MirrorQueueDependencies = defaultDependencies,
+): Promise<MirrorEligibilityResult> {
   // Strkey check, and the address is then used verbatim throughout. The EVM regex
   // this replaced rejected every Stellar address, so the mirror queue was empty
   // for every real user; the `toLowerCase()` beside it would then have failed to
   // match any stored strkey even if the guard had let one through.
   const wallet = parseAddressParam(subscriber);
-  if (!wallet) return [];
+  if (!wallet) return { pending: [], ineligible: [] };
 
   const subscribed = await dependencies.listSubscriptions(wallet).catch(() => []);
-  if (subscribed.length === 0) return [];
+  if (subscribed.length === 0) return { pending: [], ineligible: [] };
 
-  const [definitions, directory, openClaims] = await Promise.all([
+  const [definitions, directory, openClaims, closedClaims] = await Promise.all([
     dependencies.listDefinitions().catch(() => []),
     dependencies.listAgents().catch(() => []),
     dependencies.listOpenClaims().catch(() => []),
+    (dependencies.listClosedClaims?.() ?? Promise.resolve([])).catch(() => []),
   ]);
   const agentById = new Map(directory.map((agent) => [agent.id, agent]));
   const nowSeconds = Math.floor(Date.now() / 1000);
 
   const pending: PendingMirror[] = [];
   const seenClaims = new Set<number>();
+  const ineligible: IneligibleMirror[] = [];
+  // One ineligible entry per (basket, claim).
+  const classified = new Set<string>();
 
   for (const basketId of subscribed) {
     const definition = definitions.find((candidate) => candidate.id === basketId);
     if (!definition) continue;
     const budget = perMarketUsdc[basketId] ?? 2;
 
+    const markIneligible = (
+      reason: MirrorIneligibilityReason,
+      claim: { id: number; question?: string | null; deadline: number },
+      challengers: ReadonlyArray<{ address: string; stake: number; stakeAtomic?: string | bigint }>,
+    ): void => {
+      const key = `${basketId}:${claim.id}`;
+      if (classified.has(key)) return;
+      const base = {
+        reason,
+        basketId,
+        basketName: definition.name,
+        claimId: claim.id,
+        question: claim.question ?? `Claim #${claim.id}`,
+        deadline: claim.deadline,
+      };
+      if (reason === "stale_composition") {
+        classified.add(key);
+        ineligible.push(base);
+        return;
+      }
+      for (const member of definition.members) {
+        const agent = agentById.get(member.agentId);
+        const position = agent ? challengers.find((c) => c.address === agent.address) : undefined;
+        if (!agent || !position) continue;
+        classified.add(key);
+        ineligible.push({ ...base, agentId: agent.id, agentName: agent.displayName, memberStakeAtomic: stakeAtomicOf(position) });
+        return;
+      }
+    };
+
+    for (const claim of closedClaims) {
+      if (claim.creator === wallet) continue;
+      const challengers = await dependencies.listChallengers(claim.id).catch(() => []);
+      markIneligible("closed_market", claim, challengers);
+    }
+
     for (const claim of openClaims) {
       if (seenClaims.has(claim.id)) continue;
-      // No point offering a mirror that cannot be staked before it settles.
-      if (claim.deadline <= nowSeconds + 300) continue;
       if (claim.creator === wallet) continue;
+      // No point offering a mirror that cannot be staked before it settles.
+      const tooLate = claim.deadline <= nowSeconds + 300;
 
       const challengers = await dependencies.listChallengers(claim.id).catch(() => []);
       const taken = new Set(challengers.map((c) => c.address));
-      if (taken.has(wallet)) continue; // already mirrored, or acted independently
+      if (taken.has(wallet)) {
+        markIneligible("already_mirrored", claim, challengers);
+        continue;
+      }
+      if (tooLate) {
+        markIneligible("closed_market", claim, challengers);
+        continue;
+      }
 
+      let sawMissingMember = false;
       for (const member of definition.members) {
         const agent = agentById.get(member.agentId);
-        if (!agent) continue;
+        if (!agent) {
+          sawMissingMember = true;
+          continue;
+        }
         const position = challengers.find((c) => c.address === agent.address);
         if (!position) continue;
 
@@ -171,10 +283,14 @@ export async function pendingMirrorsFor(
         });
         break; // one mirror per claim: the basket takes a side, not several
       }
+      if (sawMissingMember && !seenClaims.has(claim.id)) markIneligible("stale_composition", claim, challengers);
     }
   }
 
-  return pending.sort((a, b) => a.deadline - b.deadline);
+  return {
+    pending: pending.sort((a, b) => a.deadline - b.deadline),
+    ineligible: ineligible.sort((a, b) => a.deadline - b.deadline),
+  };
 }
 
 /**

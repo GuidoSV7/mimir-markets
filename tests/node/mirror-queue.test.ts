@@ -24,6 +24,7 @@ moduleLoader._load = function stubLoad(request, parent, isMain) {
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const {
+  classifyMirrorsFor,
   pendingMirrorsFor,
   previewFollowerMirror,
   previewFollowerMirrors,
@@ -601,5 +602,41 @@ describe("previewFollowerMirror and previewFollowerMirrors service methods", () 
       dependencies: deps,
     });
     assert.equal(preview, null);
+  });
+});
+
+describe("classifyMirrorsFor ineligibility reasons", () => {
+  const OTHER = "GD2SI5PUEFKC7TONNX7OR72WMYUO7WZDSCDSIVWWXPDIDYW5OP3ETM5D";
+
+  test("explains closed, already-mirrored, and stale-composition suggestions", async () => {
+    const deps: MirrorQueueDependencies = {
+      ...makeDeps({
+        subscriptions: ["b"],
+        definitions: [{ id: "b", name: "Basket", members: [{ agentId: "gone", weightBps: 5_000 }, { agentId: "a1", weightBps: 5_000 }] }],
+        agents: [AGENT],
+        claims: [
+          { id: 1, deadline: FUTURE_DEADLINE },
+          { id: 2, deadline: FUTURE_DEADLINE },
+          { id: 3, deadline: FUTURE_DEADLINE },
+        ],
+        challengers: {
+          1: [{ address: MEMBER_ADDRESS, stake: 10 }],
+          2: [{ address: MEMBER_ADDRESS, stake: 10 }, { address: SUBSCRIBER, stake: 5 }],
+          3: [{ address: OTHER, stake: 10 }],
+          9: [{ address: MEMBER_ADDRESS, stake: 4 }],
+        },
+      }),
+      listClosedClaims: async () => [{ id: 9, deadline: PAST_DEADLINE }],
+    };
+
+    const result = await classifyMirrorsFor(SUBSCRIBER, { b: 10 }, deps);
+    assert.deepEqual(result.pending.map((p) => p.claimId), [1]);
+    const reasons = Object.fromEntries(result.ineligible.map((i) => [i.claimId, i.reason]));
+    assert.deepEqual(reasons, { 2: "already_mirrored", 3: "stale_composition", 9: "closed_market" });
+    assert.equal(result.ineligible.find((i) => i.claimId === 9)?.memberStakeAtomic, "40000000");
+    assert.deepEqual(
+      (await pendingMirrorsFor(SUBSCRIBER, { b: 10 }, deps)).map((p) => p.claimId),
+      [1],
+    );
   });
 });
