@@ -238,6 +238,10 @@ export interface FieldSpec {
   min?: number;
   /** Strings: allowed values. */
   oneOf?: readonly string[];
+  /** Arrays: maximum number of items. */
+  maxItems?: number;
+  /** Arrays: maximum total UTF-8 bytes across string items. */
+  maxTotalBytes?: number;
 }
 
 export type ShapeSpec = Record<string, FieldSpec>;
@@ -284,6 +288,22 @@ export function checkShape(payload: unknown, spec: ShapeSpec): ShapeResult {
     if (!typeOk(value, rule.type)) {
       errors.push(`${field} must be a ${rule.type}`);
       continue;
+    }
+    if (Array.isArray(value)) {
+      if (rule.maxItems !== undefined && value.length > rule.maxItems) {
+        errors.push(`${field} must have at most ${rule.maxItems} items`);
+      }
+      if (rule.maxTotalBytes !== undefined) {
+        let totalBytes = 0;
+        for (const item of value) {
+          if (typeof item === "string") {
+            totalBytes += new TextEncoder().encode(item).length;
+          }
+        }
+        if (totalBytes > rule.maxTotalBytes) {
+          errors.push(`${field} must total at most ${rule.maxTotalBytes} bytes`);
+        }
+      }
     }
     if (typeof value === "string") {
       if (rule.min !== undefined && value.length < rule.min) {
