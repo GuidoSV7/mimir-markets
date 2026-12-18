@@ -6,6 +6,7 @@ import {
   SPORTS_FINALITY_POLICY_ID,
   SPORTS_SETTLE_GRACE_HOURS_DEFAULT,
   SPORTS_SETTLE_GRACE_SECS,
+  classifySportsEvidenceFinality,
   clearRecordedSportsFinalityDecisions,
   evaluateSportsFinality,
   formatSportsFinalityPolicyVersion,
@@ -315,4 +316,46 @@ test("correctly categorizes distinct evidence reasons", () => {
 
   // Unrecognized
   assert.equal(evaluate("Random non-sports commentary text here").reason, "unrecognized");
+});
+
+// ── Evidence acquisition failure classes ──────────────────────────────
+
+test("unavailable evidence defers and is not treated as final", () => {
+  assert.equal(isSportsEventFinal(claim(), undefined as unknown as string, withinGrace), false);
+});
+
+test("stale evidence defers rather than settling inside grace", () => {
+  assert.equal(isSportsEventFinal(claim(), "Live: 2nd quarter, 6:12 remaining", withinGrace), false);
+});
+
+test("malformed evidence defers and is not treated as final", () => {
+  assert.equal(isSportsEventFinal(claim(), null as unknown as string, withinGrace), false);
+});
+
+test("unsupported evidence category defers and is not treated as final", () => {
+  assert.equal(isSportsEventFinal(claim(), "Cricket: Test match, day 3 stumps", withinGrace), false);
+});
+
+test("dependency failure at grace boundary still defers, not settled", () => {
+  assert.equal(isSportsEventFinal(claim(), undefined as unknown as string, graceBoundary), false);
+});
+
+test("evidence failure classes defer inside grace and settle only past it", () => {
+  const pastGrace = graceBoundary + 1;
+  assert.deepEqual(classifySportsEvidenceFinality(claim(), { fetchError: true }, withinGrace), {
+    final: false,
+    failureClass: "unavailable",
+    reason: "unavailable-defer",
+  });
+  assert.equal(classifySportsEvidenceFinality(claim(), {}, withinGrace).failureClass, "malformed");
+  assert.equal(
+    classifySportsEvidenceFinality(claim(), { text: "Final score 2-1", observedAt: withinGrace - 7 * 3600 }, withinGrace).failureClass,
+    "stale",
+  );
+  assert.equal(classifySportsEvidenceFinality(claim(), { text: "Final", feed: "cricket" }, withinGrace).failureClass, "unsupported");
+  assert.equal(classifySportsEvidenceFinality(claim(), { fetchError: true }, pastGrace).final, true);
+  assert.deepEqual(classifySportsEvidenceFinality(claim(), { text: "Final score 2-1", feed: "scores" }, withinGrace), {
+    final: true,
+    reason: "evidence-final",
+  });
 });

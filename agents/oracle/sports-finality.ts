@@ -22,6 +22,11 @@
  * auditable record of the evidence items considered for a finality decision
  * (source reference, capture time, content digest). Raw response bodies and
  * any credential-bearing fields are deliberately excluded.
+ *
+ * Evidence acquisition failures are reported as bounded codes so decision
+ * journals can record why evidence was unusable. Dependency failures never
+ * produce a settled verdict: they defer (skip-and-retry) unless the grace
+ * window has elapsed.
  */
 
 import { createHash } from "node:crypto"
@@ -213,7 +218,8 @@ export function classifyEvidenceFinality(text: string): EvidenceFinalityState {
 }
 
 function evaluateEvidenceText(text: string): { final: boolean; reason: SportsFinalityReason } {
-  if (text.trim().length === 0) {
+  // Missing evidence (a failed fetch) defers like empty text instead of throwing.
+  if (typeof text !== "string" || text.trim().length === 0) {
     return { final: false, reason: "empty_evidence" };
   }
   if (NOT_FINAL_MARKERS.test(text)) {
@@ -599,4 +605,71 @@ export function buildSportsEvidenceManifest(inputs: SportsEvidenceInput[]): Spor
     digest: createHash('sha256').update(e.body, 'utf8').digest('hex'),
   }))
   return { items, truncated: Math.max(0, inputs.length - kept.length) }
+}
+
+// ---------------------------------------------------------------------------
+// Evidence acquisition failure classes
+// ---------------------------------------------------------------------------
+
+/** Bounded evidence failure classes recorded in decision journals. */
+export type EvidenceFailureClass = 'unavailable' | 'stale' | 'malformed' | 'unsupported'
+
+export const EVIDENCE_FAILURE_CLASSES: readonly EvidenceFailureClass[] = [
+  'unavailable',
+  'stale',
+  'malformed',
+  'unsupported',
+]
+
+/** Structured evidence snapshot as fetched by the oracle. */
+export interface SportsEvidence {
+  /** Raw evidence text, if the fetch succeeded. */
+  text?: string
+  /** Epoch seconds at which the evidence was produced, if known. */
+  observedAt?: number
+  /** Evidence sport/feed identifier, if known. */
+  feed?: string
+  /** Set when acquisition itself failed (transport error, timeout, etc.). */
+  fetchError?: boolean
+}
+
+export interface EvidenceFinalityDecision {
+  final: boolean
+  /** Present whenever evidence was unusable; absent when evidence was read. */
+  failureClass?: EvidenceFailureClass
+  /** Short, bounded reason suitable for journals. */
+  reason: string
+}
+
+/** Maximum age (seconds) of evidence before it is considered stale. */
+export const SPORTS_EVIDENCE_MAX_AGE_SECS = 6 * 3600
+
+/** Feeds whose text format the heuristics understand. */
+const SUPPORTED_FEEDS: ReadonlySet<string> = new Set(['scores', 'sports-results'])
+
+/**
+ * Evaluate finality from structured evidence, classifying acquisition failures.
+ * Dependency failures defer rather than settle, except past the grace window.
+ */
+export function classifySportsEvidenceFinality(
+  claim: SportsClaim,
+  evidence: SportsEvidence,
+  now: number,
+): EvidenceFinalityDecision {
+  const pastGrace = now > claim.deadline + SPORTS_SETTLE_GRACE_SECS
+  const unusable = (failureClass: EvidenceFailureClass): EvidenceFinalityDecision => ({
+    final: pastGrace,
+    failureClass,
+    reason: `${failureClass}-${pastGrace ? 'past-grace' : 'defer'}`,
+  })
+
+  if (evidence.fetchError) return unusable('unavailable')
+  if (evidence.text === undefined || evidence.text === null) return unusable('malformed')
+  if (evidence.observedAt !== undefined && now - evidence.observedAt > SPORTS_EVIDENCE_MAX_AGE_SECS) {
+    return unusable('stale')
+  }
+  if (evidence.feed !== undefined && !SUPPORTED_FEEDS.has(evidence.feed)) return unusable('unsupported')
+
+  const final = isSportsEventFinal(claim, evidence.text, now)
+  return { final, reason: final ? 'evidence-final' : 'evidence-not-final' }
 }
