@@ -11,6 +11,11 @@
  * - Refuse out-of-order ups and downs that would leave gaps.
  * - Refuse irreversible downs unless `forceDestructive` is set.
  * - Never echo connection strings or secrets in error text.
+ *
+ * The runner is store-agnostic: it drives any MigrationStore implementation
+ * (MemoryMigrationStore for offline rehearsals, PostgresMigrationStore for
+ * `--live` runs). Concurrency safety is delegated to the store, which must
+ * serialize runs (e.g. via a Postgres advisory lock).
  */
 
 import { checksumMigration } from "./checksum";
@@ -37,7 +42,7 @@ export interface RunnerOptions {
   migrations?: readonly Migration[];
 }
 
-function sortedHightions(
+function sortedMigrations(
   migrations: readonly Migration[],
 ): Migration[] {
   return [...migrations].sort((a, b) => a.version - b.version);
@@ -47,7 +52,7 @@ function validateRegistry(migrations: readonly Migration[]): string[] {
   const issues: string[] = [];
   const seenVersions = new Set<number>();
   const seenIds = new Set<string>();
-  for (const m of sortedHightions(migrations)) {
+  for (const m of sortedMigrations(migrations)) {
     if (seenVersions.has(m.version)) {
       issues.push(`duplicate schema version ${m.version}`);
     }
@@ -78,7 +83,7 @@ export function planMigrateUp(
   appliedVersions: readonly number[],
   options: RunnerOptions = {},
 ): MigratePlan {
-  const migrations = sortedHightions(options.migrations ?? MIGRATIONS);
+  const migrations = sortedMigrations(options.migrations ?? MIGRATIONS);
   const applied = new Set(appliedVersions);
   const steps = migrations.filter((m) => !applied.has(m.version));
   const target =
@@ -99,7 +104,7 @@ export function planMigrateDown(
   appliedVersions: readonly number[],
   options: RunnerOptions & { steps?: number; toVersion?: number | null } = {},
 ): MigratePlan {
-  const migrations = sortedHightions(options.migrations ?? MIGRATIONS);
+  const migrations = sortedMigrations(options.migrations ?? MIGRATIONS);
   const appliedSorted = [...appliedVersions].sort((a, b) => a - b);
   const byVersion = new Map(migrations.map((m) => [m.version, m]));
 
@@ -132,7 +137,7 @@ export async function getStatus(
   store: MigrationStore,
   options: RunnerOptions = {},
 ): Promise<MigrationStatus> {
-  const migrations = sortedHightions(options.migrations ?? MIGRATIONS);
+  const migrations = sortedMigrations(options.migrations ?? MIGRATIONS);
   const registryIssues = validateRegistry(migrations);
   await store.ensureLedger();
   const applied = await store.listApplied();
@@ -193,11 +198,11 @@ async function assertReadyForRun(
 ): Promise<{ applied: AppliedMigration[]; migrations: Migration[] }> {
   const status = await getStatus(store, options);
   if (status.issues.length > 0) {
-    throw new Error(status.issues.join("; "));
+    throw new Error(redactErrorMessage(status.issues.join("; ")));
   }
   return {
     applied: [...status.applied],
-    migrations: sortedHightions(options.migrations ?? MIGRATIONS),
+    migrations: sortedMigrations(options.migrations ?? MIGRATIONS),
   };
 }
 
