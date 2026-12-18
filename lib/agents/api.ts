@@ -56,6 +56,9 @@ export interface SignedAgentRequest<T = unknown> {
   signature: string;
 }
 
+/** Retain the previously exported spelling for existing type consumers. */
+export type SignedAgentRequest<T = unknown> = SignedAgentRequest<T>;
+
 /**
  * The incident switch that stops each agent action. Anything absent has none on
  * purpose: reads, dry runs, proposals (they move no money) and every revocation,

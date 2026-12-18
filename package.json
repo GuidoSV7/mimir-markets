@@ -15,6 +15,8 @@
     "check:terms": "node scripts/check-forbidden-terms.mjs",
     "lint": "npm run check:terms",
     "test:node": "node scripts/run-node-tests.mjs",
+    "test:api-fixtures": "node scripts/run-node-tests.mjs api-contract-fixtures",
+    "check:api-fixtures": "node --import tsx scripts/check-api-contract-fixtures.ts",
     "test:node:coverage": "node scripts/run-node-tests.mjs --coverage",
     "check:locales": "node scripts/check-locale-completeness.mjs",
     "check:locales:strict": "node scripts/check-locale-completeness.mjs --strict",
