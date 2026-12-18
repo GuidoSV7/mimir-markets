@@ -107,7 +107,7 @@ The following existing events work together with lifecycle events:
 - **ClaimChallenged**: Challenge acceptance, now paired with `EscrowSeeded` and `ClaimStateTransitioned`
 - **ClaimResolved**: Settlement result, now paired with `ClaimStateTransitioned` and `DeadlineReached`
 - `**ClaimCancelled**: Cancellation completed, now paired with `ClaimStateTransitioned`
-- `*ClaimCancelled**: Cancellation completed, now paired with `ClaimStateTransitioned`
+- **ClaimCancelled**: Cancellation completed, now paired with `ClaimStateTransitioned`
 - **ClaimCancelled**: Cancellation completed, now paired with `ClaimStateTransitioned`
 
 ## mimir-squad Events
