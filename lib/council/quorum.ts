@@ -6,6 +6,12 @@
  * or whether the oracle must fall back to its own (solo) verdict — and what to do
  * when a vote is invalid, stale, duplicated, cancelled, or a dependency failure.
  *
+ * Before outcome evaluation, callers can bind a versioned council ballot commitment
+ * ({@link createBallotCommitment} / {@link verifyBallotCommitment}) covering
+ * participant identities, claim revision, the eligible vote set, and the approved
+ * voting boundary. Any ballot altered after the approved voting boundary is
+ * rejected before quorum outcome evaluation.
+ *
  * Chain remains source of truth: a cancelled or already-resolved claim never
  * produces a council settlement from this path. Below-quorum and dependency
  * failures degrade to solo oracle settlement rather than inventing a majority.
@@ -20,6 +26,7 @@
  * a captured ballot under a pinned revision yields the identical decision.
  */
 
+import { createHash } from "node:crypto";
 import { isVerdict, type Verdict } from "../verdict";
 
 /** Claim lifecycle states the quorum gate cares about. */
@@ -30,10 +37,11 @@ export type ClaimSettleState = "open" | "active" | "resolved" | "cancelled" | "p
  *
  * - **valid** — well-formed verdict for the claim being settled; may be decisive
  *   or an explicit abstention (DRAW / UNRESOLVABLE).
- * - **invalid** — malformed slug/verdict/body; never counts.
- * - **stale** — wrong claim id, already-resolved claim, or aged past maxAgeMs.
+ * - **invalid** — malformed slug/verdict/body, ineligible voter, or post-boundary alteration; never counts.
+ * - **stale** — wrong claim id/revision, already-resolved claim, aged past maxAgeMs, or recorded after voting boundary.
  * - **duplicated** — same persona already accepted onto this ballot.
  * - **cancelled** — claim is cancelled; council must not settle it.
+ * - **paused** — persona or claim is paused; vote does not count.
  * - **dependency_failure** — network / timeout / 5xx; treated as abstention for
  *   tally purposes but recorded so fallback reasons stay auditable.
  */
@@ -65,6 +73,8 @@ export type FallbackAction =
   | "abort_paused"
   /** Quorum config is unusable after normalization refusal. */
   | "abort_invalid_config"
+  /** Ballot commitment failed verification or ballot was altered after the approved voting boundary. */
+  | "abort_invalid_commitment"
   /** Deadline passed with too few decisive votes — oracle settles solo, never by default consensus. */
   | "fallback_deadline";
 
@@ -98,12 +108,42 @@ export function policyRevisionFor(effectiveQuorum: number): string {
   return `${QUORUM_POLICY_ID}:q=${effectiveQuorum}`;
 }
 
+/** Bumped whenever the canonical council ballot commitment byte layout changes. */
+export const COUNCIL_BALLOT_COMMITMENT_VERSION = 1;
+
+/** Alias for {@link COUNCIL_BALLOT_COMMITMENT_VERSION}. */
+export const BALLOT_COMMITMENT_VERSION = COUNCIL_BALLOT_COMMITMENT_VERSION;
+
+export interface BallotParticipantIdentity {
+  /** Normalized lowercase persona slug. */
+  slug: string;
+  /** Optional case-sensitive participant account/wallet identifier (e.g. Stellar G… address). */
+  address?: string;
+  /** Optional council jury track. */
+  track?: "classic" | "philosopher";
+}
+
+export type BallotParticipantInput = string | BallotParticipantIdentity;
 export interface VoteAttemptInput {
   slug: string;
+  /** Optional participant wallet/account address bound to this vote attempt. */
+  participantAddress?: string;
   /** Claim id the response claims to be about (from body or request). */
   claimId: number;
   /** Claim id the oracle is currently settling. */
   expectedClaimId: number;
+  /** Claim revision reported with the vote attempt, when revision binding is active. */
+  claimRevision?: number | string;
+  /** Claim revision expected at the settlement boundary, when revision binding is active. */
+  expectedClaimRevision?: number | string;
+  /** Optional set of eligible persona slugs allowed to vote on this claim. */
+  eligibleVoteSet?: readonly string[];
+  /** Epoch ms when the vote was originally recorded, when known. */
+  recordedAtMs?: number;
+  /** Epoch ms when the vote was altered/mutated, when known. */
+  alteredAtMs?: number;
+  /** Approved voting boundary timestamp (epoch ms); votes recorded or altered after this are rejected. */
+  votingBoundaryMs?: number;
   claimState: ClaimSettleState;
   /** True when this persona is currently paused and must not vote. */
   personaPaused?: boolean;
@@ -131,6 +171,122 @@ export interface ClassifiedVote {
   confidence?: number;
   /** True when disposition is valid and verdict is CREATOR_WINS or CHALLENGERS_WIN. */
   decisive: boolean;
+  /** Optional bound participant wallet/account address. */
+  participantAddress?: string;
+  /** Optional normalized claim revision carried by this vote. */
+  claimRevision?: string;
+  /** Optional epoch ms when this vote was recorded. */
+  recordedAtMs?: number;
+  /** Optional epoch ms when this vote was altered. */
+  alteredAtMs?: number;
+}
+
+export interface CommittedBallotVote {
+  readonly slug: string;
+  readonly participantAddress?: string;
+  readonly verdict: Verdict;
+  readonly confidence: number;
+  readonly decisive: boolean;
+  readonly recordedAtMs?: number;
+}
+
+export interface CouncilBallotCommitment {
+  readonly version: number;
+  readonly claimId: number;
+  readonly claimRevision: string;
+  readonly votingBoundaryMs: number | null;
+  readonly eligibleVoteSet: readonly string[];
+  readonly participantIdentities: readonly BallotParticipantIdentity[];
+  readonly ballot: readonly CommittedBallotVote[];
+  /** 64-character lowercase hex SHA-256 digest over the canonical commitment bytes. */
+  readonly commitmentHash: string;
+  /** Alias for {@link commitmentHash}. */
+  readonly digest: string;
+}
+
+export type BallotCommitmentFailureReason =
+  | "invalid_version"
+  | "invalid_claim_id"
+  | "invalid_claim_revision"
+  | "claim_revision_mismatch"
+  | "invalid_eligible_vote_set"
+  | "eligible_vote_set_mismatch"
+  | "ineligible_voter"
+  | "invalid_participant_identity"
+  | "participant_identity_mismatch"
+  | "invalid_voting_boundary"
+  | "recorded_after_boundary"
+  | "altered_after_boundary"
+  | "ballot_altered"
+  | "digest_mismatch";
+
+export class BallotCommitmentError extends Error {
+  constructor(
+    readonly reason: BallotCommitmentFailureReason,
+    message: string,
+  ) {
+    super(message);
+    this.name = "BallotCommitmentError";
+  }
+}
+
+export interface BallotCommitmentInput {
+  /** Schema version (defaults to {@link COUNCIL_BALLOT_COMMITMENT_VERSION}). */
+  version?: number;
+  /** Settling claim id (positive integer). */
+  claimId: number;
+  /** Claim revision identifier or number bound at the voting boundary. */
+  claimRevision: number | string;
+  /** Approved set of eligible voter slugs for this claim settlement pass. */
+  eligibleVoteSet?: readonly string[];
+  /** Alias for {@link eligibleVoteSet}. */
+  eligibleSlugs?: readonly string[];
+  /**
+   * Participant identities bound into the commitment.
+   * When omitted, derived from `eligibleVoteSet` and any addresses present on the votes.
+   */
+  participantIdentities?: readonly BallotParticipantInput[];
+  /** Alias for {@link participantIdentities}. */
+  participants?: readonly BallotParticipantInput[];
+  /** Approved voting boundary cutoff (epoch ms), when enforced. */
+  votingBoundaryMs?: number | null;
+  /** Classified vote attempts or built ballot captured at the voting boundary. */
+  votes?: readonly ClassifiedVote[];
+  /** Alias for {@link votes}. */
+  ballot?: readonly ClassifiedVote[];
+}
+
+export interface BallotCommitmentVerifyContext {
+  claimId?: number;
+  claimRevision?: number | string;
+  eligibleVoteSet?: readonly string[];
+  participantIdentities?: readonly BallotParticipantInput[];
+  votingBoundaryMs?: number | null;
+}
+
+export interface BallotCommitmentVerification {
+  ok: boolean;
+  reason?: BallotCommitmentFailureReason;
+  detail: string;
+  commitmentHash?: string;
+  expectedHash?: string;
+}
+
+export interface QuorumEvaluationOptions {
+  claimState?: ClaimSettleState;
+  strictConfig?: boolean;
+  /** Pre-sealed ballot commitment verified before outcome evaluation. */
+  commitment?: CouncilBallotCommitment;
+  /** Expected claim id verified against `commitment` or used to seal one. */
+  claimId?: number;
+  /** Expected claim revision verified before outcome evaluation. */
+  claimRevision?: number | string;
+  /** Approved eligible voter slugs verified before outcome evaluation. */
+  eligibleVoteSet?: readonly string[];
+  /** Bound participant identities verified before outcome evaluation. */
+  participantIdentities?: readonly BallotParticipantInput[];
+  /** Approved voting boundary cutoff (epoch ms); ballots altered after this are rejected. */
+  votingBoundaryMs?: number;
 }
 
 export interface QuorumEvaluation {
@@ -145,6 +301,12 @@ export interface QuorumEvaluation {
   acceptedSlugs: string[];
   /** Valid votes in ballot order (duplicates / rejects excluded). */
   ballot: ClassifiedVote[];
+  /** Present when a versioned council ballot commitment was verified or sealed. */
+  commitment?: CouncilBallotCommitment;
+  /** True when commitment verification passed; false when rejected. */
+  commitmentValid?: boolean;
+  /** Typed failure reason when `action === "abort_invalid_commitment"`. */
+  commitmentFailureReason?: BallotCommitmentFailureReason;
 }
 
 const EMPTY_DISPOSITIONS = (): Record<VoteDisposition, number> => ({
@@ -157,6 +319,20 @@ const EMPTY_DISPOSITIONS = (): Record<VoteDisposition, number> => ({
   dependency_failure: 0,
   deadline_abstention: 0,
 });
+
+/**
+ * Classify a persona that produced no response before the deliberation deadline.
+ * This is an explicit abstention, distinct from a substantive DRAW / UNRESOLVABLE
+ * verdict and from a dependency failure.
+ */
+export function classifyDeadlineAbstention(slug: string): ClassifiedVote {
+  return {
+    slug: (slug ?? "").trim().toLowerCase(),
+    disposition: "deadline_abstention",
+    reason: "no vote before council deliberation deadline",
+    decisive: false,
+  };
+}
 
 /**
  * Compare quorum/confidence policy outcomes across identical fixtures without
@@ -215,19 +391,7 @@ export function comparePolicies(
   return { rows, changedCount: rows.filter((r) => r.changed).length };
 }
 
-/**
- * Classify a persona that produced no response before the deliberation deadline.
- * This is an explicit abstention, distinct from a substantive DRAW / UNRESOLVABLE
- * verdict and from a dependency failure.
- */
-export function classifyDeadlineAbstention(slug: string): ClassifiedVote {
-  return {
-    slug: (slug ?? "").trim().toLowerCase(),
-    disposition: "deadline_abstention",
-    reason: "no vote before council deliberation deadline",
-    decisive: false,
-  };
-}
+const CONTROL_OR_SEP = /[\u0000-\u001f\u007f|,]/;
 
 export function isDecisiveVerdict(verdict: Verdict): boolean {
   return verdict === "CREATOR_WINS" || verdict === "CHALLENGERS_WIN";
@@ -260,7 +424,39 @@ export function isInvalidQuorumConfig(raw: unknown): boolean {
 function clampConfidence(value: unknown): number {
   const n = typeof value === "number" ? value : Number(value);
   if (!Number.isFinite(n)) return 0;
-  return Math.max(0, Math.min(Math.round(n), 100));
+  return Math.max(0, Math.min(100, Math.round(n)));
+}
+
+function normalizeRevisionString(value: number | string | undefined | null): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || !Number.isInteger(value) || value < 0) return null;
+    return String(value);
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed || CONTROL_OR_SEP.test(trimmed)) return null;
+    return trimmed;
+  }
+  return null;
+}
+
+function attachVoteMetadata(base: ClassifiedVote, input: VoteAttemptInput): ClassifiedVote {
+  const out: ClassifiedVote = { ...base };
+  if (input.participantAddress !== undefined) {
+    out.participantAddress = input.participantAddress.trim();
+  }
+  if (input.claimRevision !== undefined) {
+    const rev = normalizeRevisionString(input.claimRevision);
+    out.claimRevision = rev ?? String(input.claimRevision).trim();
+  }
+  if (input.recordedAtMs !== undefined) {
+    out.recordedAtMs = input.recordedAtMs;
+  }
+  if (input.alteredAtMs !== undefined) {
+    out.alteredAtMs = input.alteredAtMs;
+  }
+  return out;
 }
 
 /**
@@ -270,39 +466,51 @@ function clampConfidence(value: unknown): number {
 export function classifyVoteAttempt(input: VoteAttemptInput): ClassifiedVote {
   const slug = (input.slug ?? "").trim().toLowerCase();
   if (!slug) {
-    return {
-      slug: "",
-      disposition: "invalid",
-      reason: "missing persona slug",
-      decisive: false,
-    };
+    return attachVoteMetadata(
+      {
+        slug: "",
+        disposition: "invalid",
+        reason: "missing persona slug",
+        decisive: false,
+      },
+      input,
+    );
   }
 
   if (input.personaPaused) {
-    return {
-      slug,
-      disposition: "paused",
-      reason: "persona is paused",
-      decisive: false,
-    };
+    return attachVoteMetadata(
+      {
+        slug,
+        disposition: "paused",
+        reason: "persona is paused",
+        decisive: false,
+      },
+      input,
+    );
   }
 
   if (input.claimState === "cancelled") {
-    return {
-      slug,
-      disposition: "cancelled",
-      reason: "claim is cancelled on-chain",
-      decisive: false,
-    };
+    return attachVoteMetadata(
+      {
+        slug,
+        disposition: "cancelled",
+        reason: "claim is cancelled on-chain",
+        decisive: false,
+      },
+      input,
+    );
   }
 
   if (input.claimState === "resolved") {
-    return {
-      slug,
-      disposition: "stale",
-      reason: "claim is already resolved",
-      decisive: false,
-    };
+    return attachVoteMetadata(
+      {
+        slug,
+        disposition: "stale",
+        reason: "claim is already resolved",
+        decisive: false,
+      },
+      input,
+    );
   }
 
   if (
@@ -311,12 +519,90 @@ export function classifyVoteAttempt(input: VoteAttemptInput): ClassifiedVote {
     !Number.isInteger(input.claimId) ||
     input.claimId !== input.expectedClaimId
   ) {
-    return {
-      slug,
-      disposition: "stale",
-      reason: `vote claimId ${input.claimId} does not match settling claim ${input.expectedClaimId}`,
-      decisive: false,
-    };
+    return attachVoteMetadata(
+      {
+        slug,
+        disposition: "stale",
+        reason: `vote claimId ${input.claimId} does not match settling claim ${input.expectedClaimId}`,
+        decisive: false,
+      },
+      input,
+    );
+  }
+
+  if (input.expectedClaimRevision !== undefined) {
+    const expectedRev = normalizeRevisionString(input.expectedClaimRevision);
+    const actualRev = normalizeRevisionString(input.claimRevision);
+    if (!expectedRev || !actualRev || actualRev !== expectedRev) {
+      return attachVoteMetadata(
+        {
+          slug,
+          disposition: "stale",
+          reason: `vote claimRevision ${String(input.claimRevision)} does not match settling revision ${String(input.expectedClaimRevision)}`,
+          decisive: false,
+        },
+        input,
+      );
+    }
+  }
+
+  if (input.eligibleVoteSet !== undefined) {
+    const eligible = new Set(
+      input.eligibleVoteSet.map((s) => (typeof s === "string" ? s.trim().toLowerCase() : "")).filter(Boolean),
+    );
+    if (!eligible.has(slug)) {
+      return attachVoteMetadata(
+        {
+          slug,
+          disposition: "invalid",
+          reason: `persona '${slug}' is not in the eligible vote set`,
+          decisive: false,
+        },
+        input,
+      );
+    }
+  }
+
+  if (input.votingBoundaryMs !== undefined) {
+    if (!Number.isFinite(input.votingBoundaryMs) || input.votingBoundaryMs < 0) {
+      return attachVoteMetadata(
+        {
+          slug,
+          disposition: "invalid",
+          reason: `invalid votingBoundaryMs ${String(input.votingBoundaryMs)}`,
+          decisive: false,
+        },
+        input,
+      );
+    }
+    if (
+      input.alteredAtMs !== undefined &&
+      (!Number.isFinite(input.alteredAtMs) || input.alteredAtMs > input.votingBoundaryMs)
+    ) {
+      return attachVoteMetadata(
+        {
+          slug,
+          disposition: "invalid",
+          reason: `vote altered at ${String(input.alteredAtMs)}ms after approved voting boundary ${input.votingBoundaryMs}ms`,
+          decisive: false,
+        },
+        input,
+      );
+    }
+    if (
+      input.recordedAtMs !== undefined &&
+      (!Number.isFinite(input.recordedAtMs) || input.recordedAtMs > input.votingBoundaryMs)
+    ) {
+      return attachVoteMetadata(
+        {
+          slug,
+          disposition: "stale",
+          reason: `vote recorded at ${String(input.recordedAtMs)}ms after approved voting boundary ${input.votingBoundaryMs}ms`,
+          decisive: false,
+        },
+        input,
+      );
+    }
   }
 
   if (
@@ -327,21 +613,27 @@ export function classifyVoteAttempt(input: VoteAttemptInput): ClassifiedVote {
     Number.isFinite(input.ageMs) &&
     input.ageMs > input.maxAgeMs
   ) {
-    return {
-      slug,
-      disposition: "stale",
-      reason: `vote age ${input.ageMs}ms exceeds maxAgeMs ${input.maxAgeMs}`,
-      decisive: false,
-    };
+    return attachVoteMetadata(
+      {
+        slug,
+        disposition: "stale",
+        reason: `vote age ${input.ageMs}ms exceeds maxAgeMs ${input.maxAgeMs}`,
+        decisive: false,
+      },
+      input,
+    );
   }
 
   if (input.status === "network_error" || input.status === "timeout") {
-    return {
-      slug,
-      disposition: "dependency_failure",
-      reason: input.status === "timeout" ? "vote request timed out" : "vote request network failure",
-      decisive: false,
-    };
+    return attachVoteMetadata(
+      {
+        slug,
+        disposition: "dependency_failure",
+        reason: input.status === "timeout" ? "vote request timed out" : "vote request network failure",
+        decisive: false,
+      },
+      input,
+    );
   }
 
   if (input.status === "http_error") {
@@ -349,47 +641,62 @@ export function classifyVoteAttempt(input: VoteAttemptInput): ClassifiedVote {
     // 5xx / 502-style upstream failures are dependency problems; 4xx are invalid
     // requests or persona/policy refusals — not something retrying the roster fixes.
     if (code >= 500 || code === 0) {
-      return {
-        slug,
-        disposition: "dependency_failure",
-        reason: `vote endpoint HTTP ${code || "error"}`,
-        decisive: false,
-      };
+      return attachVoteMetadata(
+        {
+          slug,
+          disposition: "dependency_failure",
+          reason: `vote endpoint HTTP ${code || "error"}`,
+          decisive: false,
+        },
+        input,
+      );
     }
     if (code === 404) {
-      return {
-        slug,
-        disposition: "stale",
-        reason: "claim not found at vote endpoint",
-        decisive: false,
-      };
+      return attachVoteMetadata(
+        {
+          slug,
+          disposition: "stale",
+          reason: "claim not found at vote endpoint",
+          decisive: false,
+        },
+        input,
+      );
     }
-    return {
-      slug,
-      disposition: "invalid",
-      reason: `vote endpoint HTTP ${code}`,
-      decisive: false,
-    };
+    return attachVoteMetadata(
+      {
+        slug,
+        disposition: "invalid",
+        reason: `vote endpoint HTTP ${code}`,
+        decisive: false,
+      },
+      input,
+    );
   }
 
   if (!isVerdict(input.verdict)) {
-    return {
-      slug,
-      disposition: "invalid",
-      reason: "missing or unknown verdict",
-      decisive: false,
-    };
+    return attachVoteMetadata(
+      {
+        slug,
+        disposition: "invalid",
+        reason: "missing or unknown verdict",
+        decisive: false,
+      },
+      input,
+    );
   }
 
   const confidence = clampConfidence(input.confidence);
-  return {
-    slug,
-    disposition: "valid",
-    reason: "accepted",
-    verdict: input.verdict,
-    confidence,
-    decisive: isDecisiveVerdict(input.verdict),
-  };
+  return attachVoteMetadata(
+    {
+      slug,
+      disposition: "valid",
+      reason: "accepted",
+      verdict: input.verdict,
+      confidence,
+      decisive: isDecisiveVerdict(input.verdict),
+    },
+    input,
+  );
 }
 
 /**
@@ -435,6 +742,719 @@ function countDispositions(
   return counts;
 }
 
+// ── Versioned Council Ballot Commitment ──────────────────────────────────────
+
+function failCommitment(reason: BallotCommitmentFailureReason, message: string): never {
+  throw new BallotCommitmentError(reason, message);
+}
+
+function normalizeEligibleVoteSet(raw: readonly string[] | undefined): string[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    failCommitment("invalid_eligible_vote_set", "eligibleVoteSet must be a non-empty array of persona slugs");
+  }
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== "string") {
+      failCommitment("invalid_eligible_vote_set", "eligibleVoteSet entries must be strings");
+    }
+    const slug = entry.trim().toLowerCase();
+    if (!slug || CONTROL_OR_SEP.test(slug)) {
+      failCommitment("invalid_eligible_vote_set", `invalid eligible persona slug '${String(entry)}'`);
+    }
+    if (seen.has(slug)) {
+      failCommitment("invalid_eligible_vote_set", `duplicate eligible persona slug '${slug}'`);
+    }
+    seen.add(slug);
+    normalized.push(slug);
+  }
+  return normalized.sort((a, b) => a.localeCompare(b));
+}
+
+function normalizeParticipantIdentities(
+  raw: readonly BallotParticipantInput[] | undefined,
+  eligibleVoteSet: readonly string[],
+  votes: readonly ClassifiedVote[],
+): BallotParticipantIdentity[] {
+  const eligibleSet = new Set(eligibleVoteSet);
+  const bySlug = new Map<string, BallotParticipantIdentity>();
+
+  if (raw !== undefined) {
+    if (!Array.isArray(raw) || raw.length === 0) {
+      failCommitment("invalid_participant_identity", "participantIdentities must be a non-empty array when provided");
+    }
+    for (const item of raw) {
+      const spec: BallotParticipantIdentity =
+        typeof item === "string"
+          ? { slug: item }
+          : item && typeof item === "object"
+            ? item
+            : failCommitment("invalid_participant_identity", "participant identity must be a string or object");
+      const slug = (spec.slug ?? "").trim().toLowerCase();
+      if (!slug || CONTROL_OR_SEP.test(slug)) {
+        failCommitment("invalid_participant_identity", `invalid participant slug '${String(spec.slug)}'`);
+      }
+      if (!eligibleSet.has(slug)) {
+        failCommitment(
+          "ineligible_voter",
+          `participant '${slug}' is not in the eligible vote set`,
+        );
+      }
+      if (bySlug.has(slug)) {
+        failCommitment("invalid_participant_identity", `duplicate participant identity for '${slug}'`);
+      }
+      const address = spec.address !== undefined ? spec.address.trim() : undefined;
+      if (address !== undefined && (!address || CONTROL_OR_SEP.test(address))) {
+        failCommitment("invalid_participant_identity", `invalid participant address for '${slug}'`);
+      }
+      const track = spec.track;
+      if (track !== undefined && track !== "classic" && track !== "philosopher") {
+        failCommitment("invalid_participant_identity", `invalid participant track '${String(track)}' for '${slug}'`);
+      }
+      const entry: BallotParticipantIdentity = {
+        slug,
+        ...(address ? { address } : {}),
+        ...(track ? { track } : {}),
+      };
+      bySlug.set(slug, Object.freeze(entry));
+    }
+  } else {
+    // Derive canonical participant identities from the eligible vote set + any vote addresses.
+    const voteAddresses = new Map<string, string>();
+    for (const v of votes) {
+      if (v.disposition === "valid" && v.participantAddress) {
+        const slug = v.slug.trim().toLowerCase();
+        const addr = v.participantAddress.trim();
+        if (CONTROL_OR_SEP.test(addr)) {
+          failCommitment("invalid_participant_identity", `invalid participantAddress on vote for '${slug}'`);
+        }
+        if (!voteAddresses.has(slug)) {
+          voteAddresses.set(slug, addr);
+        }
+      }
+    }
+    for (const slug of eligibleVoteSet) {
+      const address = voteAddresses.get(slug);
+      bySlug.set(
+        slug,
+        Object.freeze({
+          slug,
+          ...(address ? { address } : {}),
+        }),
+      );
+    }
+  }
+
+  return [...bySlug.values()].sort((a, b) => a.slug.localeCompare(b.slug));
+}
+
+function serializeParticipant(p: BallotParticipantIdentity): string {
+  return `${p.slug}@${p.address ?? ""}:${p.track ?? ""}`;
+}
+
+function serializeCommittedVote(v: CommittedBallotVote): string {
+  return [
+    v.slug,
+    v.participantAddress ?? "",
+    v.verdict,
+    String(v.confidence),
+    v.decisive ? "1" : "0",
+    v.recordedAtMs !== undefined ? String(v.recordedAtMs) : "",
+  ].join("|");
+}
+
+/**
+ * Deterministic canonical payload for a versioned council ballot commitment.
+ */
+export function canonicalBallotCommitmentPayload(
+  commitment: Omit<CouncilBallotCommitment, "commitmentHash" | "digest">,
+): string {
+  const lines = [
+    "mimir-council-ballot-commitment",
+    `version:${commitment.version}`,
+    `claim:${commitment.claimId}`,
+    `revision:${commitment.claimRevision}`,
+    `boundary:${commitment.votingBoundaryMs === null ? "none" : commitment.votingBoundaryMs}`,
+    `eligible:${commitment.eligibleVoteSet.join(",")}`,
+    `participants:${commitment.participantIdentities.map(serializeParticipant).join(",")}`,
+    `ballot:${commitment.ballot.length}`,
+    ...commitment.ballot.map(serializeCommittedVote),
+  ];
+  return lines.join("\n");
+}
+
+function computeCommitmentDigest(
+  commitment: Omit<CouncilBallotCommitment, "commitmentHash" | "digest">,
+): string {
+  return createHash("sha256")
+    .update(canonicalBallotCommitmentPayload(commitment), "utf8")
+    .digest("hex");
+}
+
+/**
+ * Create a versioned council ballot commitment before outcome evaluation.
+ *
+ * Binds:
+ * - schema `version` ({@link COUNCIL_BALLOT_COMMITMENT_VERSION})
+ * - `claimId` and `claimRevision`
+ * - `eligibleVoteSet` (the approved eligible persona slugs)
+ * - `participantIdentities` (persona slugs and optional wallet addresses / tracks)
+ * - `votingBoundaryMs` (when provided) and the canonical `ballot` snapshot.
+ *
+ * Throws {@link BallotCommitmentError} if any input is malformed, if a voter is
+ * outside the eligible vote set or mismatches its bound participant identity, or
+ * if any vote was recorded or altered after `votingBoundaryMs`.
+ */
+export function createBallotCommitment(input: BallotCommitmentInput): CouncilBallotCommitment {
+  const version = input.version ?? COUNCIL_BALLOT_COMMITMENT_VERSION;
+  if (
+    typeof version !== "number" ||
+    !Number.isInteger(version) ||
+    version !== COUNCIL_BALLOT_COMMITMENT_VERSION
+  ) {
+    failCommitment(
+      "invalid_version",
+      `unsupported council ballot commitment version: ${String(version)}`,
+    );
+  }
+
+  if (!Number.isInteger(input.claimId) || input.claimId < 1) {
+    failCommitment("invalid_claim_id", `claimId must be a positive integer, got ${String(input.claimId)}`);
+  }
+
+  const claimRevision = normalizeRevisionString(input.claimRevision);
+  if (!claimRevision) {
+    failCommitment(
+      "invalid_claim_revision",
+      `claimRevision must be a non-empty string or non-negative integer, got ${String(input.claimRevision)}`,
+    );
+  }
+
+  let votingBoundaryMs: number | null = null;
+  if (input.votingBoundaryMs !== undefined && input.votingBoundaryMs !== null) {
+    if (
+      typeof input.votingBoundaryMs !== "number" ||
+      !Number.isFinite(input.votingBoundaryMs) ||
+      !Number.isInteger(input.votingBoundaryMs) ||
+      input.votingBoundaryMs < 0
+    ) {
+      failCommitment(
+        "invalid_voting_boundary",
+        `votingBoundaryMs must be a non-negative integer epoch ms, got ${String(input.votingBoundaryMs)}`,
+      );
+    }
+    votingBoundaryMs = input.votingBoundaryMs;
+  }
+
+  const rawVotes = input.votes ?? input.ballot ?? [];
+  if (!Array.isArray(rawVotes)) {
+    failCommitment("ballot_altered", "votes must be an array");
+  }
+
+  const eligibleVoteSet = normalizeEligibleVoteSet(input.eligibleVoteSet ?? input.eligibleSlugs);
+  const eligibleSet = new Set(eligibleVoteSet);
+  const participantIdentities = normalizeParticipantIdentities(
+    input.participantIdentities ?? input.participants,
+    eligibleVoteSet,
+    rawVotes,
+  );
+  const participantBySlug = new Map(participantIdentities.map((p) => [p.slug, p]));
+
+  // Pre-check all attempts for post-boundary alteration or ineligible valid votes
+  // before folding duplicates, so boundary violations never slip through silently.
+  for (const attempt of rawVotes) {
+    if (!attempt || typeof attempt !== "object") {
+      failCommitment("ballot_altered", "malformed vote entry in ballot");
+    }
+    const slug = (attempt.slug ?? "").trim().toLowerCase();
+    if (votingBoundaryMs !== null) {
+      if (
+        attempt.alteredAtMs !== undefined &&
+        (!Number.isFinite(attempt.alteredAtMs) || attempt.alteredAtMs > votingBoundaryMs)
+      ) {
+        failCommitment(
+          "altered_after_boundary",
+          `vote for '${slug || "unknown"}' was altered at ${String(attempt.alteredAtMs)}ms after approved voting boundary ${votingBoundaryMs}ms`,
+        );
+      }
+      if (
+        attempt.recordedAtMs !== undefined &&
+        (!Number.isFinite(attempt.recordedAtMs) || attempt.recordedAtMs > votingBoundaryMs)
+      ) {
+        failCommitment(
+          "recorded_after_boundary",
+          `vote for '${slug || "unknown"}' was recorded at ${String(attempt.recordedAtMs)}ms after approved voting boundary ${votingBoundaryMs}ms`,
+        );
+      }
+    }
+    if (attempt.claimRevision !== undefined) {
+      const attemptRev = normalizeRevisionString(attempt.claimRevision);
+      if (!attemptRev || attemptRev !== claimRevision) {
+        failCommitment(
+          "claim_revision_mismatch",
+          `vote for '${slug || "unknown"}' targets claimRevision '${String(attempt.claimRevision)}', expected '${claimRevision}'`,
+        );
+      }
+    }
+    if (attempt.disposition === "valid") {
+      if (!slug || !eligibleSet.has(slug)) {
+        failCommitment(
+          "ineligible_voter",
+          `voter '${slug}' is not in the committed eligible vote set`,
+        );
+      }
+      const boundParticipant = participantBySlug.get(slug);
+      if (!boundParticipant) {
+        failCommitment(
+          "participant_identity_mismatch",
+          `voter '${slug}' has no bound participant identity`,
+        );
+      }
+      if (attempt.participantAddress !== undefined) {
+        const addr = attempt.participantAddress.trim();
+        if (!addr || CONTROL_OR_SEP.test(addr)) {
+          failCommitment("invalid_participant_identity", `invalid participantAddress for '${slug}'`);
+        }
+        if (boundParticipant.address && boundParticipant.address !== addr) {
+          failCommitment(
+            "participant_identity_mismatch",
+            `voter '${slug}' participantAddress '${addr}' does not match bound address '${boundParticipant.address}'`,
+          );
+        }
+      }
+    }
+  }
+
+  const { ballot: folded } = buildBallot([...rawVotes]);
+  const committedBallot: CommittedBallotVote[] = folded.map((vote) => {
+    const slug = vote.slug.trim().toLowerCase();
+    if (!vote.verdict || !isVerdict(vote.verdict)) {
+      failCommitment("ballot_altered", `valid ballot vote for '${slug}' is missing a valid verdict`);
+    }
+    const confidence = clampConfidence(vote.confidence);
+    const decisive = isDecisiveVerdict(vote.verdict);
+    if (vote.decisive !== decisive) {
+      failCommitment("ballot_altered", `ballot vote for '${slug}' has inconsistent decisive flag`);
+    }
+    const bound = participantBySlug.get(slug);
+    const participantAddress = vote.participantAddress?.trim() || bound?.address;
+    const item: CommittedBallotVote = {
+      slug,
+      ...(participantAddress ? { participantAddress } : {}),
+      verdict: vote.verdict,
+      confidence,
+      decisive,
+      ...(vote.recordedAtMs !== undefined ? { recordedAtMs: vote.recordedAtMs } : {}),
+    };
+    return Object.freeze(item);
+  });
+
+  const unsigned = {
+    version,
+    claimId: input.claimId,
+    claimRevision,
+    votingBoundaryMs,
+    eligibleVoteSet: Object.freeze([...eligibleVoteSet]),
+    participantIdentities: Object.freeze([...participantIdentities]),
+    ballot: Object.freeze(committedBallot),
+  };
+
+  const commitmentHash = computeCommitmentDigest(unsigned);
+
+  return Object.freeze({
+    ...unsigned,
+    commitmentHash,
+    digest: commitmentHash,
+  });
+}
+
+/** Alias for {@link createBallotCommitment}. */
+export const commitCouncilBallot = createBallotCommitment;
+
+/**
+ * Verify a candidate ballot and evaluation context against a versioned council
+ * ballot commitment before outcome evaluation.
+ *
+ * Rejects any ballot altered after the approved voting boundary, any claim
+ * revision or eligible vote set drift, any participant identity mismatch, and
+ * any version or SHA-256 digest mismatch.
+ */
+export function verifyBallotCommitment(
+  commitment: CouncilBallotCommitment | null | undefined,
+  attempts: readonly ClassifiedVote[],
+  context?: BallotCommitmentVerifyContext,
+): BallotCommitmentVerification {
+  if (!commitment || typeof commitment !== "object") {
+    return {
+      ok: false,
+      reason: "ballot_altered",
+      detail: "missing council ballot commitment",
+    };
+  }
+
+  if (
+    typeof commitment.version !== "number" ||
+    !Number.isInteger(commitment.version) ||
+    commitment.version !== COUNCIL_BALLOT_COMMITMENT_VERSION
+  ) {
+    return {
+      ok: false,
+      reason: "invalid_version",
+      detail: `unsupported ballot commitment version ${String(commitment.version)} (expected ${COUNCIL_BALLOT_COMMITMENT_VERSION})`,
+    };
+  }
+
+  if (!Number.isInteger(commitment.claimId) || commitment.claimId < 1) {
+    return {
+      ok: false,
+      reason: "invalid_claim_id",
+      detail: `invalid committed claimId ${String(commitment.claimId)}`,
+    };
+  }
+
+  if (context?.claimId !== undefined && context.claimId !== commitment.claimId) {
+    return {
+      ok: false,
+      reason: "invalid_claim_id",
+      detail: `evaluation claimId ${context.claimId} does not match committed claimId ${commitment.claimId}`,
+    };
+  }
+
+  const committedRevision = normalizeRevisionString(commitment.claimRevision);
+  if (!committedRevision) {
+    return {
+      ok: false,
+      reason: "invalid_claim_revision",
+      detail: "committed claimRevision is empty or invalid",
+    };
+  }
+
+  if (context?.claimRevision !== undefined) {
+    const contextRevision = normalizeRevisionString(context.claimRevision);
+    if (!contextRevision || contextRevision !== committedRevision) {
+      return {
+        ok: false,
+        reason: "claim_revision_mismatch",
+        detail: `evaluation claimRevision '${String(context.claimRevision)}' does not match committed revision '${committedRevision}'`,
+      };
+    }
+  }
+
+  if (
+    commitment.votingBoundaryMs !== null &&
+    (typeof commitment.votingBoundaryMs !== "number" ||
+      !Number.isFinite(commitment.votingBoundaryMs) ||
+      !Number.isInteger(commitment.votingBoundaryMs) ||
+      commitment.votingBoundaryMs < 0)
+  ) {
+    return {
+      ok: false,
+      reason: "invalid_voting_boundary",
+      detail: `invalid committed votingBoundaryMs ${String(commitment.votingBoundaryMs)}`,
+    };
+  }
+
+  if (
+    context?.votingBoundaryMs !== undefined &&
+    context.votingBoundaryMs !== null &&
+    commitment.votingBoundaryMs !== null &&
+    context.votingBoundaryMs !== commitment.votingBoundaryMs
+  ) {
+    return {
+      ok: false,
+      reason: "invalid_voting_boundary",
+      detail: `evaluation votingBoundaryMs ${context.votingBoundaryMs} does not match committed boundary ${commitment.votingBoundaryMs}`,
+    };
+  }
+
+  const effectiveBoundaryMs =
+    commitment.votingBoundaryMs ??
+    (context?.votingBoundaryMs !== undefined && context.votingBoundaryMs !== null
+      ? context.votingBoundaryMs
+      : null);
+
+  let committedEligible: string[];
+  try {
+    committedEligible = normalizeEligibleVoteSet(commitment.eligibleVoteSet);
+  } catch (err) {
+    return {
+      ok: false,
+      reason: err instanceof BallotCommitmentError ? err.reason : "invalid_eligible_vote_set",
+      detail: err instanceof Error ? err.message : "invalid committed eligibleVoteSet",
+    };
+  }
+
+  if (
+    committedEligible.length !== commitment.eligibleVoteSet.length ||
+    committedEligible.some((slug, idx) => slug !== commitment.eligibleVoteSet[idx])
+  ) {
+    return {
+      ok: false,
+      reason: "eligible_vote_set_mismatch",
+      detail: "committed eligibleVoteSet is not in canonical form",
+    };
+  }
+
+  if (context?.eligibleVoteSet !== undefined) {
+    let contextEligible: string[];
+    try {
+      contextEligible = normalizeEligibleVoteSet(context.eligibleVoteSet);
+    } catch (err) {
+      return {
+        ok: false,
+        reason: err instanceof BallotCommitmentError ? err.reason : "invalid_eligible_vote_set",
+        detail: err instanceof Error ? err.message : "invalid context eligibleVoteSet",
+      };
+    }
+    if (
+      contextEligible.length !== committedEligible.length ||
+      contextEligible.some((slug, idx) => slug !== committedEligible[idx])
+    ) {
+      return {
+        ok: false,
+        reason: "eligible_vote_set_mismatch",
+        detail: `eligible vote set [${contextEligible.join(",")}] does not match committed set [${committedEligible.join(",")}]`,
+      };
+    }
+  }
+
+  let committedParticipants: BallotParticipantIdentity[];
+  try {
+    committedParticipants = normalizeParticipantIdentities(
+      commitment.participantIdentities,
+      committedEligible,
+      [],
+    );
+  } catch (err) {
+    return {
+      ok: false,
+      reason: err instanceof BallotCommitmentError ? err.reason : "invalid_participant_identity",
+      detail: err instanceof Error ? err.message : "invalid committed participantIdentities",
+    };
+  }
+
+  if (
+    committedParticipants.length !== commitment.participantIdentities.length ||
+    committedParticipants.some(
+      (p, idx) =>
+        serializeParticipant(p) !== serializeParticipant(commitment.participantIdentities[idx]!),
+    )
+  ) {
+    return {
+      ok: false,
+      reason: "participant_identity_mismatch",
+      detail: "committed participantIdentities were altered or out of canonical order",
+    };
+  }
+
+  if (context?.participantIdentities !== undefined) {
+    let contextParticipants: BallotParticipantIdentity[];
+    try {
+      contextParticipants = normalizeParticipantIdentities(
+        context.participantIdentities,
+        committedEligible,
+        [],
+      );
+    } catch (err) {
+      return {
+        ok: false,
+        reason: err instanceof BallotCommitmentError ? err.reason : "invalid_participant_identity",
+        detail: err instanceof Error ? err.message : "invalid context participantIdentities",
+      };
+    }
+    if (
+      contextParticipants.length !== committedParticipants.length ||
+      contextParticipants.some(
+        (p, idx) => serializeParticipant(p) !== serializeParticipant(committedParticipants[idx]!),
+      )
+    ) {
+      return {
+        ok: false,
+        reason: "participant_identity_mismatch",
+        detail: "evaluation participantIdentities do not match committed participant identities",
+      };
+    }
+  }
+
+  // Recompute digest over the commitment object itself to detect any tampering with commitment fields.
+  const expectedHash = computeCommitmentDigest({
+    version: commitment.version,
+    claimId: commitment.claimId,
+    claimRevision: committedRevision,
+    votingBoundaryMs: commitment.votingBoundaryMs,
+    eligibleVoteSet: commitment.eligibleVoteSet,
+    participantIdentities: commitment.participantIdentities,
+    ballot: commitment.ballot,
+  });
+
+  const providedHash = (commitment.commitmentHash ?? commitment.digest ?? "").trim().toLowerCase();
+  if (
+    !providedHash ||
+    providedHash !== expectedHash ||
+    (commitment.digest !== undefined && commitment.digest.trim().toLowerCase() !== expectedHash)
+  ) {
+    return {
+      ok: false,
+      reason: "digest_mismatch",
+      detail: "ballot commitment hash does not match canonical commitment payload",
+      commitmentHash: providedHash,
+      expectedHash,
+    };
+  }
+
+  const eligibleSet = new Set(committedEligible);
+  const participantBySlug = new Map(committedParticipants.map((p) => [p.slug, p]));
+
+  // Inspect every attempt for post-boundary edits, revision drift, or ineligible voters.
+  for (const attempt of attempts) {
+    const slug = (attempt.slug ?? "").trim().toLowerCase();
+    if (effectiveBoundaryMs !== null) {
+      if (
+        attempt.alteredAtMs !== undefined &&
+        (!Number.isFinite(attempt.alteredAtMs) || attempt.alteredAtMs > effectiveBoundaryMs)
+      ) {
+        return {
+          ok: false,
+          reason: "altered_after_boundary",
+          detail: `ballot vote for '${slug || "unknown"}' was altered at ${String(attempt.alteredAtMs)}ms after approved voting boundary ${effectiveBoundaryMs}ms`,
+          commitmentHash: providedHash,
+          expectedHash,
+        };
+      }
+      if (
+        attempt.recordedAtMs !== undefined &&
+        (!Number.isFinite(attempt.recordedAtMs) || attempt.recordedAtMs > effectiveBoundaryMs)
+      ) {
+        return {
+          ok: false,
+          reason: "recorded_after_boundary",
+          detail: `ballot vote for '${slug || "unknown"}' was recorded at ${String(attempt.recordedAtMs)}ms after approved voting boundary ${effectiveBoundaryMs}ms`,
+          commitmentHash: providedHash,
+          expectedHash,
+        };
+      }
+    }
+    if (attempt.claimRevision !== undefined) {
+      const attemptRev = normalizeRevisionString(attempt.claimRevision);
+      if (!attemptRev || attemptRev !== committedRevision) {
+        return {
+          ok: false,
+          reason: "claim_revision_mismatch",
+          detail: `ballot vote for '${slug || "unknown"}' carries claimRevision '${String(attempt.claimRevision)}', expected '${committedRevision}'`,
+          commitmentHash: providedHash,
+          expectedHash,
+        };
+      }
+    }
+    if (attempt.disposition === "valid") {
+      if (!slug || !eligibleSet.has(slug)) {
+        return {
+          ok: false,
+          reason: "ineligible_voter",
+          detail: `ballot vote from '${slug}' is not in the committed eligible vote set`,
+          commitmentHash: providedHash,
+          expectedHash,
+        };
+      }
+      const bound = participantBySlug.get(slug);
+      if (!bound) {
+        return {
+          ok: false,
+          reason: "participant_identity_mismatch",
+          detail: `ballot vote from '${slug}' is missing a committed participant identity`,
+          commitmentHash: providedHash,
+          expectedHash,
+        };
+      }
+      if (
+        bound.address &&
+        attempt.participantAddress !== undefined &&
+        attempt.participantAddress.trim() !== bound.address
+      ) {
+        return {
+          ok: false,
+          reason: "participant_identity_mismatch",
+          detail: `ballot vote from '${slug}' has participantAddress '${attempt.participantAddress.trim()}', expected '${bound.address}'`,
+          commitmentHash: providedHash,
+          expectedHash,
+        };
+      }
+    }
+  }
+
+  // Compare folded valid ballot against committed ballot snapshot.
+  const { ballot: candidateBallot } = buildBallot([...attempts]);
+  if (candidateBallot.length !== commitment.ballot.length) {
+    return {
+      ok: false,
+      reason: "altered_after_boundary",
+      detail: `ballot vote count (${candidateBallot.length}) differs from committed ballot (${commitment.ballot.length}) after voting boundary`,
+      commitmentHash: providedHash,
+      expectedHash,
+    };
+  }
+
+  for (let i = 0; i < commitment.ballot.length; i += 1) {
+    const committedVote = commitment.ballot[i]!;
+    const actualVote = candidateBallot[i]!;
+    const actualSlug = actualVote.slug.trim().toLowerCase();
+    const bound = participantBySlug.get(actualSlug);
+    const actualAddress = actualVote.participantAddress?.trim() || bound?.address;
+    const actualConfidence = clampConfidence(actualVote.confidence);
+
+    if (actualSlug !== committedVote.slug) {
+      return {
+        ok: false,
+        reason: "altered_after_boundary",
+        detail: `ballot order or voter at position ${i} changed from '${committedVote.slug}' to '${actualSlug}' after voting boundary`,
+        commitmentHash: providedHash,
+        expectedHash,
+      };
+    }
+    if ((actualAddress ?? undefined) !== (committedVote.participantAddress ?? undefined)) {
+      return {
+        ok: false,
+        reason: "participant_identity_mismatch",
+        detail: `participant address for '${actualSlug}' changed after voting boundary`,
+        commitmentHash: providedHash,
+        expectedHash,
+      };
+    }
+    if (
+      actualVote.verdict !== committedVote.verdict ||
+      actualConfidence !== committedVote.confidence ||
+      actualVote.decisive !== committedVote.decisive
+    ) {
+      return {
+        ok: false,
+        reason: "altered_after_boundary",
+        detail: `ballot vote for '${actualSlug}' was altered after approved voting boundary`,
+        commitmentHash: providedHash,
+        expectedHash,
+      };
+    }
+    if (
+      committedVote.recordedAtMs !== undefined &&
+      actualVote.recordedAtMs !== committedVote.recordedAtMs
+    ) {
+      return {
+        ok: false,
+        reason: "altered_after_boundary",
+        detail: `recordedAtMs for '${actualSlug}' changed after approved voting boundary`,
+        commitmentHash: providedHash,
+        expectedHash,
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    detail: "ballot commitment verified",
+    commitmentHash: expectedHash,
+    expectedHash,
+  };
+}
+
 /**
  * Decide whether the council ballot may settle the claim, or how to fall back.
  *
@@ -442,16 +1462,18 @@ function countDispositions(
  * quorum, so a recorded decision can be replayed deterministically under the
  * same revision.
  *
+ * When a ballot commitment or voting-boundary binding is supplied in `opts`,
+ * it is verified BEFORE outcome evaluation. Any ballot altered after the
+ * approved voting boundary (or mismatching participant identities, claim
+ * revision, or eligible vote set) is rejected with `abort_invalid_commitment`.
+ *
  * @param strictConfig — when set and {@link isInvalidQuorumConfig} is true,
  *   returns `abort_invalid_config` instead of normalizing.
  */
 export function evaluateQuorum(
   attempts: ClassifiedVote[],
   quorumRaw: unknown = DEFAULT_COUNCIL_QUORUM,
-  opts?: {
-    claimState?: ClaimSettleState;
-    strictConfig?: boolean;
-  },
+  opts?: QuorumEvaluationOptions,
 ): QuorumEvaluation {
   const claimState = opts?.claimState;
   const quorum = normalizeQuorum(quorumRaw);
@@ -513,25 +1535,208 @@ export function evaluateQuorum(
     };
   }
 
+  // Verify or seal the versioned council ballot commitment BEFORE outcome evaluation.
+  let verifiedCommitment: CouncilBallotCommitment | undefined;
+  const hasCommitmentContext =
+    opts?.commitment !== undefined ||
+    opts?.votingBoundaryMs !== undefined ||
+    opts?.eligibleVoteSet !== undefined ||
+    opts?.claimRevision !== undefined ||
+    opts?.participantIdentities !== undefined;
+
+  if (opts?.commitment !== undefined) {
+    const verification = verifyBallotCommitment(opts.commitment, attempts, {
+      claimId: opts.claimId,
+      claimRevision: opts.claimRevision,
+      eligibleVoteSet: opts.eligibleVoteSet,
+      participantIdentities: opts.participantIdentities,
+      votingBoundaryMs: opts.votingBoundaryMs,
+    });
+    if (!verification.ok) {
+      return {
+        action: "abort_invalid_commitment",
+        quorum,
+        policyRevision,
+        decisiveCount: 0,
+        acceptedCount: 0,
+        dispositions: countDispositions(attempts),
+        reason: `ballot commitment rejected (${verification.reason ?? "ballot_altered"}): ${verification.detail}`,
+        acceptedSlugs: [],
+        ballot: [],
+        commitment: opts.commitment,
+        commitmentValid: false,
+        commitmentFailureReason: verification.reason ?? "ballot_altered",
+      };
+    }
+    verifiedCommitment = opts.commitment;
+  } else if (hasCommitmentContext) {
+    try {
+      const derivedEligible =
+        opts?.eligibleVoteSet ??
+        Array.from(
+          new Set(
+            attempts
+              .map((a) => (a.slug ?? "").trim().toLowerCase())
+              .filter(Boolean),
+          ),
+        );
+      verifiedCommitment = createBallotCommitment({
+        claimId: opts?.claimId ?? 1,
+        claimRevision: opts?.claimRevision ?? 1,
+        eligibleVoteSet: derivedEligible.length > 0 ? derivedEligible : ["__none__"],
+        participantIdentities: opts?.participantIdentities,
+        votingBoundaryMs: opts?.votingBoundaryMs,
+        votes: attempts,
+      });
+    } catch (err) {
+      const failureReason: BallotCommitmentFailureReason =
+        err instanceof BallotCommitmentError ? err.reason : "ballot_altered";
+      const detail = err instanceof Error ? err.message : "invalid ballot commitment";
+      return {
+        action: "abort_invalid_commitment",
+        quorum,
+        policyRevision,
+        decisiveCount: 0,
+        acceptedCount: 0,
+        dispositions: countDispositions(attempts),
+        reason: `ballot commitment rejected (${failureReason}): ${detail}`,
+        acceptedSlugs: [],
+        ballot: [],
+        commitmentValid: false,
+        commitmentFailureReason: failureReason,
+      };
+    }
+  }
+
   const { ballot, rejected } = buildBallot(attempts);
   const all = [...ballot, ...rejected];
   const dispositions = countDispositions(all);
-  const decisive = ballot.filter((vote) => vote.decisive);
+  const decisive = ballot.filter((v) => v.decisive);
   const decisiveCount = decisive.length;
-  const acceptedSlugs = ballot.map((vote) => vote.slug);
-  const met = decisiveCount >= quorum;
+  const acceptedSlugs = ballot.map((v) => v.slug);
+  const commitmentProps =
+    verifiedCommitment !== undefined
+      ? { commitment: verifiedCommitment, commitmentValid: true }
+      : {};
+
+  if (decisiveCount >= quorum) {
+    return {
+      action: "use_council",
+      quorum,
+      policyRevision,
+      decisiveCount,
+      acceptedCount: ballot.length,
+      dispositions,
+      reason: `quorum met: ${decisiveCount}/${quorum} decisive votes`,
+      acceptedSlugs,
+      ballot,
+      ...commitmentProps,
+    };
+  }
+
+  const dep = dispositions.dependency_failure;
+  const paused = dispositions.paused;
+  const reasonParts = [
+    `below quorum: ${decisiveCount}/${quorum} decisive votes — solo fallback`,
+    dispositions.invalid ? `${dispositions.invalid} invalid` : null,
+    dispositions.stale ? `${dispositions.stale} stale` : null,
+    dispositions.duplicated ? `${dispositions.duplicated} duplicated` : null,
+    dispositions.cancelled ? `${dispositions.cancelled} cancelled` : null,
+    paused ? `${paused} paused` : null,
+    dep ? `${dep} dependency_failure` : null,
+  ].filter(Boolean);
 
   return {
-    action: met ? "use_council" : "fallback_solo",
+    action: "fallback_solo",
     quorum,
     policyRevision,
     decisiveCount,
     acceptedCount: ballot.length,
     dispositions,
-    reason: met
-      ? `quorum met: ${decisiveCount}/${quorum} decisive votes`
-      : `below quorum: ${decisiveCount}/${quorum} decisive votes — solo fallback`,
+    reason: reasonParts.join("; "),
     acceptedSlugs,
     ballot,
+    ...commitmentProps,
   };
+}
+
+/** True when the oracle should settle with its own evidence (not abort). */
+export function shouldFallbackSolo(evaluation: QuorumEvaluation): boolean {
+  return evaluation.action === "fallback_solo";
+}
+
+/** True when council tally is authoritative for this settlement. */
+export function shouldUseCouncil(evaluation: QuorumEvaluation): boolean {
+  return evaluation.action === "use_council";
+}
+
+/** Minimal shape of a claim as read from chain for joinability selection. */
+export interface JoinableClaimInput {
+  id: number;
+  /** Claim lifecycle state as reported by the contract. */
+  state?: ClaimSettleState | string;
+  /** Unix seconds deadline for joining, when known. */
+  joinDeadline?: number | bigint | null;
+  /** Unix seconds when the claim was created, when known. */
+  createdAt?: number | bigint | null;
+  /** True when the claim has already been settled/resolved. */
+  resolved?: boolean;
+  /** True when the claim has been cancelled. */
+  cancelled?: boolean;
+  /** True when the claim is paused. */
+  paused?: boolean;
+  /** Number of jurors already on the claim, when known. */
+  jurCount?: number;
+  /** Maximum jurors allowed on the claim, when known. */
+  maxJurors?: number;
+}
+
+const TERMINAL_STATES = new Set<string>(["cancelled", "resolved"]);
+
+function toSeconds(value: number | bigint | null | undefined): number | null {
+  if (value == null || value === undefined) return null;
+  if (typeof value === "bigint") {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+  }
+  return Number.isFinite(value) ? value : null;
+}
+
+/**
+ * Select claims that are still joinable at `totalSeconds`: open/active,
+ * not cancelled/resolved/paused, join deadline not yet passed, and juror
+ * slots remaining. Pure so the poll loop can delegate the filter to it and
+ * tests can exercise it without a chain.
+ *
+ * @param claims — batched reads from `readClaimsBatch`
+ * @param now — current time in Unix seconds (matches contract timestamps)
+ */
+export function selectJoinableClaims(
+  claims: readonly JoinableClaimInput[],
+  now: number,
+): JoinableClaimInput[] {
+  if (!Number.isFinite(now)) return [];
+  const out: JoinableClaimInput[] = [];
+  for (const claim of claims) {
+    if (!claim || !Number.isInteger(claim.id) || claim.id < 1) continue;
+    if (claim.resolved || claim.cancelled || claim.paused) continue;
+    if (claim.state != null && TERMINAL_STATES.has(String(claim.state).toLowerCase())) continue;
+    if (claim.state != null && String(claim.state).toLowerCase() === "paused") continue;
+
+    const deadline = toSeconds(claim.joinDeadline);
+    if (deadline != null && deadline > 0 && now >= deadline) continue;
+
+    if (
+      claim.maxJurors != null &&
+      Number.isFinite(claim.maxJurors) &&
+      claim.jurCount != null &&
+      Number.isFinite(claim.jurCount) &&
+      claim.jurCount >= claim.maxJurors
+    ) {
+      continue;
+    }
+
+    out.push(claim);
+  }
+  return out;
 }
