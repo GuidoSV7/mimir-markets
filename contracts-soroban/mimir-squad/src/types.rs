@@ -187,4 +187,13 @@ pub enum Error {
     UnsupportedManifestVersion = 35,
     /// The settlement manifest digest does not match the bound market state.
     ManifestDigestMismatch = 36,
+    /// A squad withdrawal was refused because the depositor has no position
+    /// in the pool. Distinct from `InsufficientUnlocked` and `IncompatibleState`.
+    NoPosition = 37,
+    /// A squad withdrawal was refused because the requested amount exceeds the
+    /// depositor's unlocked balance.
+    InsufficientUnlocked = 38,
+    /// A squad withdrawal was refused because the pool is in a state that does
+    /// not permit withdrawals (e.g. resolved or cancelled).
+    IncompatibleState = 39,
 }
