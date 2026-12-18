@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useId, useState } from "react";
 import { formatAtomicUsdc } from "@/lib/usdc";
 import { computeCopyUsageFromExecutions, type CopyUsageExecutionRow } from "@/lib/copy-trading";
 import type { CopyPermissionFeedbackView, CopyPermissionStatus } from "@/lib/copy-permission-feedback";
@@ -18,6 +18,11 @@ const STATUS_THEME: Record<CopyPermissionStatus, { label: string; tone: string; 
   expired: { label: "Expired", tone: "border-pv-muted/40 bg-pv-surface text-pv-muted", icon: Clock },
 };
 
+const REASON_CODE_LABELS: Record<string, string> = {
+  revoked: "Permanently revoked: retry will not succeed.",
+  expired: "Expired: renew the permission to resume copying.",
+};
+
 export function CopyPermissionCard({
   feedback,
   executions = [],
@@ -31,6 +36,12 @@ export function CopyPermissionCard({
 }) {
   const theme = STATUS_THEME[feedback.status] ?? STATUS_THEME.invalid;
   const Icon = theme.icon;
+
+  const isPermanentlyRevoked = feedback.status === "revoked" || feedback.isRevoked;
+
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const confirmTitleId = useId();
+  const confirmDescId = useId();
 
   // Resolve timezone only after mount so SSR markup stays stable and the reset
   // stamps reflect the viewer's zone (mirrors components/LiveDeadline.tsx).
@@ -106,6 +117,11 @@ export function CopyPermissionCard({
         aria-live="polite"
       >
         <span className="font-medium text-pv-text">Feedback:</span> {feedback.detail}
+        {REASON_CODE_LABELS[feedback.status] && (
+          <span className="mt-1 block text-pv-muted">
+            {isPermanentlyRevoked ? REASON_CODE_LABELS.revoked : REASON_CODE_LABELS[feedback.status]}
+          </span>
+        )}
       </div>
 
       <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4 text-xs">

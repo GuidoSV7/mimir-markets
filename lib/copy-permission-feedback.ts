@@ -14,8 +14,15 @@
  * - `disconnected` — wallet is disconnected or does not match permission owner
  * - `dependency_failure` — Soroban RPC or index dependency error during verification
  * - `paused` — platform or permission execution paused by operational policy
- * - `revoked` — permission revoked by owner
- * - `expired` — permission lifecycle has passed expiresAt timestamp
+ * - `revoked` — permission revoked by owner (terminal; retry is not advised)
+ * - `expired` — permission lifecycle has passed expiresAt timestamp (terminal)
+ *
+ * Reason codes and effective times:
+ * - Every terminal status (`revoked`, `expired`) carries a stable `reasonCode`
+ *   and an `effectiveAt` timestamp so callers can distinguish a permanently
+ *   revoked grant from one that merely lapsed by time.
+ * - `retryAdvised` is false for `revoked` and `expired`: neither can recover
+ *   by waiting or re-querying the chain, so suggesting a retry would mislead.
  *
  * Money & Address invariants:
  * - All amounts are bounded atomic USDC at 7 decimals.
@@ -43,6 +50,25 @@ export type CopyPermissionStatus =
   | "paused"
   | "revoked"
   | "expired";
+
+/** Stable, machine-readable reason for a status. Never reworded by callers. */
+export type CopyPermissionReasonCode =
+  | "permission_revoked"
+  | "permission_expired"
+  | "permission_paused"
+  | "global_paused"
+  | "wallet_disconnected"
+  | "wallet_mismatch"
+  | "permission_not_found"
+  | "malformed_bounds"
+  | "policy_invalid"
+  | "token_mismatch"
+  | "spender_mismatch"
+  | "dependency_unavailable"
+  | "snapshot_stale"
+  | "allowance_insufficient"
+  | "balance_insufficient"
+  | "ready";
 
 export interface CopyPermissionFeedbackInput {
   /** Permission record. Null if not found; undefined if still loading. */
@@ -82,6 +108,11 @@ export interface CopyPermissionFeedbackInput {
 export interface CopyPermissionFeedbackView {
   status: CopyPermissionStatus;
   statusMessageKey: CopyPermissionStatus;
+  reasonCode: CopyPermissionReasonCode;
+  /** Unix ms at which the status became true (revocation/expiry/pause time), if known. */
+  effectiveAt: number | null;
+  /** False for terminal states (revoked, expired): retrying cannot change the outcome. */
+  retryAdvised: boolean;
   detail: string;
   permissionId: string | null;
   ownerWallet: string | null;
@@ -119,12 +150,17 @@ export interface CopyPermissionFeedbackView {
 
 function emptyFeedback(
   status: CopyPermissionStatus,
+  reasonCode: CopyPermissionReasonCode,
   detail: string,
   overrides: Partial<CopyPermissionFeedbackView> = {},
 ): CopyPermissionFeedbackView {
+  const terminal = status === "revoked" || status === "expired";
   return {
     status,
     statusMessageKey: status,
+    reasonCode,
+    effectiveAt: null,
+    retryAdvised: !terminal,
     detail,
     permissionId: null,
     ownerWallet: null,
@@ -167,17 +203,21 @@ export function buildCopyPermissionFeedback(
 
   // 1. Loading
   if (input.loading || input.permission === undefined) {
-    return emptyFeedback("loading", "Querying on-chain allowance and policy bounds.");
+    return emptyFeedback("loading", "ready", "Querying on-chain allowance and policy bounds.");
   }
 
   // 2. Disconnected
   if (input.disconnected) {
-    return emptyFeedback("disconnected", "Wallet is disconnected. Connect owner wallet to view or manage execution permissions.");
+    return emptyFeedback(
+      "disconnected",
+      "wallet_disconnected",
+      "Wallet is disconnected. Connect owner wallet to view or manage execution permissions.",
+    );
   }
 
   // 3. Not Found
   if (input.permission === null) {
-    return emptyFeedback("invalid", "No copy execution permission found for this identifier.");
+    return emptyFeedback("invalid", "permission_not_found", "No copy execution permission found for this identifier.");
   }
 
   const p = input.permission;
@@ -193,7 +233,7 @@ export function buildCopyPermissionFeedback(
     weeklyCapAtomic = parseUsdcAtomic(p.weeklyCapUsdc);
     totalOpenExposureAtomic = parseUsdcAtomic(p.totalOpenExposureUsdc);
   } catch {
-    return emptyFeedback("invalid", "Permission defines malformed numeric financial bounds.", {
+    return emptyFeedback("invalid", "malformed_bounds", "Permission defines malformed numeric financial bounds.", {
       permissionId: p.permissionId,
       ownerWallet: p.ownerWallet,
     });
@@ -205,7 +245,7 @@ export function buildCopyPermissionFeedback(
     input.connectedWallet !== null &&
     input.connectedWallet.trim() !== p.ownerWallet.trim()
   ) {
-    return emptyFeedback("disconnected", "Connected wallet does not match permission owner.", {
+    return emptyFeedback("disconnected", "wallet_mismatch", "Connected wallet does not match permission owner.", {
       permissionId: p.permissionId,
       ownerWallet: p.ownerWallet,
     });
@@ -219,7 +259,7 @@ export function buildCopyPermissionFeedback(
     now,
   );
   if (validationError) {
-    return emptyFeedback("invalid", `Policy fails contract constraints: ${validationError}`, {
+    return emptyFeedback("invalid", "policy_invalid", `Policy fails contract constraints: ${validationError}`, {
       permissionId: p.permissionId,
       ownerWallet: p.ownerWallet,
       executionAgentId: p.executionAgentId,
@@ -227,10 +267,10 @@ export function buildCopyPermissionFeedback(
     });
   }
 
-  // 5. Revoked
+  // 5. Revoked (terminal). effectiveAt is the revocation time when recorded.
   const isRevoked = p.status === "revoked";
   if (isRevoked) {
-    return emptyFeedback("revoked", "Copy execution permission has been revoked by the owner.", {
+    return emptyFeedback("revoked", "permission_revoked", "Copy execution permission has been revoked by the owner.", {
       permissionId: p.permissionId,
       ownerWallet: p.ownerWallet,
       executionAgentId: p.executionAgentId,
@@ -238,33 +278,41 @@ export function buildCopyPermissionFeedback(
       isRevoked: true,
       isTokenConfigured: true,
       isSpenderConfigured: true,
+      effectiveAt: p.revokedAt ?? null,
+      expiresAt: p.expiresAt,
     });
   }
 
   // 6. Global or permission pause
   const isPaused = Boolean(input.globalPaused || p.status === "paused");
   if (isPaused) {
-    return emptyFeedback("paused", "Copy trading execution is currently paused.", {
-      permissionId: p.permissionId,
-      ownerWallet: p.ownerWallet,
-      executionAgentId: p.executionAgentId,
-      signalAgentId: p.signalAgentId,
-      isPaused: true,
-      isTokenConfigured: true,
-      isSpenderConfigured: true,
-    });
+    return emptyFeedback(
+      "paused",
+      input.globalPaused ? "global_paused" : "permission_paused",
+      "Copy trading execution is currently paused.",
+      {
+        permissionId: p.permissionId,
+        ownerWallet: p.ownerWallet,
+        executionAgentId: p.executionAgentId,
+        signalAgentId: p.signalAgentId,
+        isPaused: true,
+        isTokenConfigured: true,
+        isSpenderConfigured: true,
+      },
+    );
   }
 
-  // 7. Expired
+  // 7. Expired (terminal). effectiveAt is the expiry instant.
   const isExpired = p.expiresAt <= now;
   if (isExpired) {
-    return emptyFeedback("expired", "Copy execution permission has expired.", {
+    return emptyFeedback("expired", "permission_expired", "Copy execution permission has expired.", {
       permissionId: p.permissionId,
       ownerWallet: p.ownerWallet,
       executionAgentId: p.executionAgentId,
       signalAgentId: p.signalAgentId,
       isExpired: true,
       expiresAt: p.expiresAt,
+      effectiveAt: p.expiresAt,
       isTokenConfigured: true,
       isSpenderConfigured: true,
     });
@@ -279,6 +327,7 @@ export function buildCopyPermissionFeedback(
   if (!isTokenConfigured) {
     return emptyFeedback(
       "invalid",
+      "token_mismatch",
       `Permission token (${p.spendPermission.token}) does not match configured USDC SAC (${expectedToken}).`,
       {
         permissionId: p.permissionId,
@@ -292,6 +341,7 @@ export function buildCopyPermissionFeedback(
   if (!isSpenderConfigured) {
     return emptyFeedback(
       "invalid",
+      "spender_mismatch",
       `Permission spender (${p.spendPermission.spender}) does not match configured spender (${expectedSpender}).`,
       {
         permissionId: p.permissionId,
@@ -306,6 +356,7 @@ export function buildCopyPermissionFeedback(
   if (input.dependencyFailure || input.onchainAllowanceAtomic === null) {
     return emptyFeedback(
       "dependency_failure",
+      "dependency_unavailable",
       "Unable to verify on-chain USDC allowance via Soroban RPC.",
       {
         permissionId: p.permissionId,
@@ -341,24 +392,26 @@ export function buildCopyPermissionFeedback(
     : 0n;
 
   let status: CopyPermissionStatus = "ready";
+  let reasonCode: CopyPermissionReasonCode = "ready";
   let detail = "Active execution permission backed by contract allowance.";
 
   if (isStale) {
     status = "stale";
+    reasonCode = "snapshot_stale";
     detail = "Permission or on-chain allowance snapshot may be stale; refresh to confirm latest ledger state.";
   } else if (!hasSufficientAllowance) {
     status = "invalid";
+    reasonCode = "allowance_insufficient";
     detail = onchainAllowance === 0n
-      ? "On-chain USDC allowance is zero. Approve spender on the USDC contract before execution can proceed."
-      : `On-chain allowance (${onchainAllowance} atomic) is less than the per-position stake cap (${maxPerPositionAtomic} atomic).`;
+      ? "On-chain allowance is zero."
+      : "On-chain allowance is below the per-position bound.";
   } else if (!hasSufficientBalance) {
-    detail = "Account USDC balance is below the per-position stake cap.";
+    status = "invalid";
+    reasonCode = "balance_insufficient";
+    detail = "On-chain USDC balance is below the per-position bound.";
   }
 
-  return {
-    status,
-    statusMessageKey: status,
-    detail,
+  return emptyFeedback(status, reasonCode, detail, {
     permissionId: p.permissionId,
     ownerWallet: p.ownerWallet,
     executionAgentId: p.executionAgentId,
@@ -386,7 +439,7 @@ export function buildCopyPermissionFeedback(
     minConfidenceBps: p.minConfidenceBps,
     minPayoutBps: p.minPayoutBps,
     expiresAt: p.expiresAt,
-  };
+  });
 }
 
 /**
