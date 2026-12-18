@@ -75,6 +75,8 @@ export type VoteDisposition =
   | "cancelled"
   | "paused"
   | "dependency_failure"
+  | "equivocation"
+  | "expired"
   /**
    * Persona did not vote before the council deliberation deadline. Counted as
    * abstention (never as a decisive or DRAW vote) so missing votes cannot be
@@ -191,11 +193,7 @@ export interface VoteAttemptInput {
   ageMs?: number;
   /** Responses older than this are stale (optional). */
   maxAgeMs?: number;
-  /**
-   * Optional arrival/delivery identity for this vote attempt (e.g. request id,
-   * trace id, or receipt id). Preserved on the accepted ballot entry so
-   * deduplicated retries reference the original arrival identity.
-   */
+  /** Optional arrival/delivery identity for retry deduplication. */
   arrivalId?: string;
   /** True when this vote submission or ballot is explicitly expired. */
   expired?: boolean;
@@ -385,6 +383,51 @@ export interface QuorumEvaluationOptions extends BuildBallotOptions {
   votingBoundaryMs?: number;
 }
 
+export type CouncilAgreementStatus = "measured" | "absent_ballot";
+
+/**
+ * Agreement percentage paired with its valid eligible vote sample size (`n`).
+ *
+ * - When at least one valid eligible vote is present (`sampleSize > 0`),
+ *   `status` is `"measured"` and `agreementPct` is an integer 0..100 (where
+ *   `0` means a real ballot with zero votes agreeing with the target/decisive
+ *   side).
+ * - When no valid eligible votes exist (`sampleSize === 0`), `status` is
+ *   `"absent_ballot"` and `agreementPct` is `null` so an absent ballot is
+ *   never displayed or interpreted as 0% agreement.
+ */
+export interface CouncilAgreementSummary {
+  status: CouncilAgreementStatus;
+  /** Valid eligible votes used as the denominator (`n`). */
+  sampleSize: number;
+  /** Valid eligible votes matching `verdict` (0 when absent or none match). */
+  agreeingVotes: number;
+  /** Integer percentage 0..100 when measured, or `null` when ballot is absent. */
+  agreementPct: number | null;
+  /** Target or leading decisive verdict, or `null` when absent/tied/non-decisive. */
+  verdict: Verdict | null;
+  /** Total vote attempts inspected before filtering to valid eligible votes. */
+  totalAttempts: number;
+  /** Attempts excluded from the denominator (invalid, stale, duplicate, ineligible, etc.). */
+  excludedCount: number;
+  /** Formatted string pairing agreement percentage with sample size (or absent ballot label). */
+  display: string;
+}
+
+export interface CouncilAgreementOptions {
+  /**
+   * Optional set of eligible persona slugs. When supplied, only valid votes
+   * from personas in this set enter the denominator (case-insensitive).
+   */
+  eligibleVoteSet?: readonly string[];
+  /**
+   * Optional target verdict to measure agreement against. When omitted,
+   * measures agreement on the leading decisive verdict (`CREATOR_WINS` or
+   * `CHALLENGERS_WIN`).
+   */
+  targetVerdict?: Verdict;
+}
+
 export interface QuorumEvaluation {
   action: FallbackAction;
   quorum: number;
@@ -392,6 +435,10 @@ export interface QuorumEvaluation {
   policyRevision: string;
   decisiveCount: number;
   acceptedCount: number;
+  /** Number of valid eligible votes in the evaluated ballot (sample size `n`). */
+  sampleSize: number;
+  /** Agreement percentage paired with sample size (distinguishes absent ballot from 0%). */
+  agreement: CouncilAgreementSummary;
   dispositions: Record<VoteDisposition, number>;
   reason: string;
   acceptedSlugs: string[];
@@ -417,9 +464,9 @@ const EMPTY_DISPOSITIONS = (): Record<VoteDisposition, number> => ({
   cancelled: 0,
   paused: 0,
   dependency_failure: 0,
-  deadline_abstention: 0,
   equivocation: 0,
   expired: 0,
+  deadline_abstention: 0,
 });
 
 /**
@@ -968,9 +1015,118 @@ export function buildBallot(
   return { ballot, rejected, conflicts };
 }
 
-function countDispositions(
-  votes: ClassifiedVote[],
-): Record<VoteDisposition, number> {
+/**
+ * Format an agreement percentage alongside its valid eligible vote sample size.
+ *
+ * Distinguishes an absent ballot (`sampleSize === 0` or `agreementPct === null`)
+ * from a real ballot with 0% agreement (`0% (0/n, n=n)`).
+ */
+export function formatAgreementWithSampleSize(
+  summary: Pick<CouncilAgreementSummary, "status" | "agreementPct" | "agreeingVotes" | "sampleSize">,
+): string {
+  if (
+    summary.status === "absent_ballot" ||
+    summary.sampleSize <= 0 ||
+    summary.agreementPct === null
+  ) {
+    return "No ballot (n=0)";
+  }
+  return `${summary.agreementPct}% (${summary.agreeingVotes}/${summary.sampleSize}, n=${summary.sampleSize})`;
+}
+
+/**
+ * Summarize council agreement percentage alongside sample size using only
+ * valid eligible votes as the denominator.
+ *
+ * Invalid, stale, duplicated, cancelled, paused, expired, equivocated,
+ * dependency-failure, deadline-abstention, and ineligible-voter attempts are
+ * excluded from the denominator. An absent ballot (`sampleSize === 0`) yields
+ * `status: "absent_ballot"` and `agreementPct: null` rather than `0%`.
+ */
+export function summarizeCouncilAgreement(
+  attempts: readonly ClassifiedVote[],
+  opts?: CouncilAgreementOptions,
+): CouncilAgreementSummary {
+  const { ballot } = buildBallot([...attempts]);
+  const eligibleSet =
+    opts?.eligibleVoteSet !== undefined
+      ? new Set(
+          opts.eligibleVoteSet
+            .map((s) => (typeof s === "string" ? s.trim().toLowerCase() : ""))
+            .filter(Boolean),
+        )
+      : null;
+
+  const validEligible = ballot.filter((v) => {
+    const slug = (v.slug ?? "").trim().toLowerCase();
+    if (!slug) return false;
+    if (eligibleSet !== null && !eligibleSet.has(slug)) return false;
+    return v.verdict !== undefined && isVerdict(v.verdict);
+  });
+
+  const sampleSize = validEligible.length;
+  const totalAttempts = attempts.length;
+  const excludedCount = Math.max(0, totalAttempts - sampleSize);
+
+  if (sampleSize === 0) {
+    const absent: CouncilAgreementSummary = {
+      status: "absent_ballot",
+      sampleSize: 0,
+      agreeingVotes: 0,
+      agreementPct: null,
+      verdict: null,
+      totalAttempts,
+      excludedCount,
+      display: "No ballot (n=0)",
+    };
+    return absent;
+  }
+
+  let agreeingVotes = 0;
+  let verdict: Verdict | null = null;
+
+  if (opts?.targetVerdict !== undefined) {
+    verdict = opts.targetVerdict;
+    agreeingVotes = validEligible.filter((v) => v.verdict === opts.targetVerdict).length;
+  } else {
+    let creator = 0;
+    let challengers = 0;
+    for (const v of validEligible) {
+      if (v.verdict === "CREATOR_WINS") creator += 1;
+      else if (v.verdict === "CHALLENGERS_WIN" || (v.verdict as string) === "CHALLENGERS_WIN") {
+        challengers += 1;
+      }
+    }
+    if (creator === 0 && challengers === 0) {
+      agreeingVotes = 0;
+      verdict = null;
+    } else if (creator > challengers) {
+      agreeingVotes = creator;
+      verdict = "CREATOR_WINS";
+    } else if (challengers > creator) {
+      agreeingVotes = challengers;
+      verdict = "CHALLENGERS_WIN";
+    } else {
+      agreeingVotes = creator;
+      verdict = null;
+    }
+  }
+
+  const agreementPct = Math.round((agreeingVotes / sampleSize) * 100);
+  const status: CouncilAgreementStatus = "measured";
+  return {
+    status,
+    sampleSize,
+    agreeingVotes,
+    agreementPct,
+    verdict,
+    totalAttempts,
+    excludedCount,
+    display: formatAgreementWithSampleSize({ status, agreementPct, agreeingVotes, sampleSize }),
+  };
+}
+
+function countDispositions(votes: readonly ClassifiedVote[]): Record<VoteDisposition, number> {
   const counts = EMPTY_DISPOSITIONS();
   for (const vote of votes) counts[vote.disposition] += 1;
   return counts;
@@ -1712,6 +1868,7 @@ export function evaluateQuorum(
   const claimState = opts?.claimState;
   const quorum = normalizeQuorum(quorumRaw);
   const policyRevision = policyRevisionFor(quorum);
+  const absentAgreement = summarizeCouncilAgreement([]);
 
   if (claimState === "cancelled") {
     return {
@@ -1720,6 +1877,8 @@ export function evaluateQuorum(
       policyRevision,
       decisiveCount: 0,
       acceptedCount: 0,
+      sampleSize: 0,
+      agreement: absentAgreement,
       dispositions: countDispositions(attempts),
       reason: "claim is cancelled — council settlement aborted",
       acceptedSlugs: [],
@@ -1735,6 +1894,8 @@ export function evaluateQuorum(
       policyRevision,
       decisiveCount: 0,
       acceptedCount: 0,
+      sampleSize: 0,
+      agreement: absentAgreement,
       dispositions: countDispositions(attempts),
       reason: "claim is already resolved — council pass is stale",
       acceptedSlugs: [],
@@ -1750,6 +1911,8 @@ export function evaluateQuorum(
       policyRevision,
       decisiveCount: 0,
       acceptedCount: 0,
+      sampleSize: 0,
+      agreement: absentAgreement,
       dispositions: countDispositions(attempts),
       reason: "claim is paused — council settlement aborted",
       acceptedSlugs: [],
@@ -1773,6 +1936,8 @@ export function evaluateQuorum(
       policyRevision,
       decisiveCount: 0,
       acceptedCount: 0,
+      sampleSize: 0,
+      agreement: absentAgreement,
       dispositions: countDispositions(attempts),
       reason: "ballot expired — council settlement aborted",
       acceptedSlugs: [],
@@ -1788,6 +1953,8 @@ export function evaluateQuorum(
       policyRevision: policyRevisionFor(0),
       decisiveCount: 0,
       acceptedCount: 0,
+      sampleSize: 0,
+      agreement: absentAgreement,
       dispositions: countDispositions(attempts),
       reason: `invalid COUNCIL_QUORUM value: ${String(quorumRaw)}`,
       acceptedSlugs: [],
@@ -1820,6 +1987,8 @@ export function evaluateQuorum(
         policyRevision,
         decisiveCount: 0,
         acceptedCount: 0,
+        sampleSize: 0,
+        agreement: summarizeCouncilAgreement([]),
         dispositions: countDispositions(attempts),
         reason: `ballot commitment rejected (${verification.reason ?? "ballot_altered"}): ${verification.detail}`,
         acceptedSlugs: [],
@@ -1860,6 +2029,8 @@ export function evaluateQuorum(
         policyRevision,
         decisiveCount: 0,
         acceptedCount: 0,
+        sampleSize: 0,
+        agreement: summarizeCouncilAgreement([]),
         dispositions: countDispositions(attempts),
         reason: `ballot commitment rejected (${failureReason}): ${detail}`,
         acceptedSlugs: [],
@@ -1884,6 +2055,9 @@ export function evaluateQuorum(
   const independence = opts?.checkIndependence
     ? evaluateQuorumIndependence(ballot, undefined, { quorum, ...opts.independenceConfig })
     : undefined;
+  const agreement = summarizeCouncilAgreement(attempts, {
+    eligibleVoteSet: opts?.eligibleVoteSet,
+  });
 
   if (decisiveCount >= quorum) {
     return {
@@ -1892,8 +2066,10 @@ export function evaluateQuorum(
       policyRevision,
       decisiveCount,
       acceptedCount: ballot.length,
+      sampleSize: agreement.sampleSize,
+      agreement,
       dispositions,
-      reason: `quorum met: ${decisiveCount}/${quorum} decisive votes`,
+      reason: `quorum met: ${decisiveCount}/${quorum} decisive votes (${agreement.display})`,
       acceptedSlugs,
       ballot,
       conflicts,
@@ -1904,16 +2080,18 @@ export function evaluateQuorum(
 
   const dep = dispositions.dependency_failure;
   const paused = dispositions.paused;
+  const equiv = dispositions.equivocation;
+  const expired = dispositions.expired;
   const reasonParts = [
-    `below quorum: ${decisiveCount}/${quorum} decisive votes — solo fallback`,
+    `below quorum: ${decisiveCount} decisive < ${quorum} (${agreement.display})`,
     dispositions.invalid ? `${dispositions.invalid} invalid` : null,
     dispositions.stale ? `${dispositions.stale} stale` : null,
     dispositions.duplicated ? `${dispositions.duplicated} duplicated` : null,
     dispositions.cancelled ? `${dispositions.cancelled} cancelled` : null,
     paused ? `${paused} paused` : null,
     dep ? `${dep} dependency_failure` : null,
-    dispositions.equivocation ? `${dispositions.equivocation} equivocation` : null,
-    dispositions.expired ? `${dispositions.expired} expired` : null,
+    equiv ? `${equiv} equivocation` : null,
+    expired ? `${expired} expired` : null,
   ].filter(Boolean);
 
   return {
@@ -1922,6 +2100,8 @@ export function evaluateQuorum(
     policyRevision,
     decisiveCount,
     acceptedCount: ballot.length,
+    sampleSize: agreement.sampleSize,
+    agreement,
     dispositions,
     reason: reasonParts.join("; "),
     acceptedSlugs,
