@@ -65,6 +65,7 @@ import {
 } from "./stellar";
 import { USDC_CODE, USDC_ISSUER, usdcAsset } from "./usdc";
 import { isUncertainSubmissionError } from "./wallet-submission-recovery";
+import { ObsoleteSigningIntentError, isObsoleteSigningIntentError } from "./wallet-signing-intent";
 import {
   getBrowserWalletSigningCoordinator,
   resolveUncoordinatedSignTransaction,
@@ -352,6 +353,16 @@ export interface EnsureUsdcTrustlineOptions {
   };
   /** Optional trustline reader override for testing. */
   readTrustline?: (address: string) => Promise<TrustlineState>;
+  /**
+   * Generation of the signing intent. When provided along with
+   * getActiveIntentGeneration, ensureUsdcTrustline verifies that the intent
+   * remains active after the wallet signs and drops obsolete results.
+   */
+  intentGeneration?: number;
+  /** Accessor returning the active intent generation to guard against stale responses. */
+  getActiveIntentGeneration?: () => number;
+  /** Accessor returning the active wallet address to guard against account switches. */
+  getActiveAddress?: () => string | null;
 }
 
 /** Read/submit server override accepted by {@link ensureUsdcTrustline}. */
@@ -414,6 +425,17 @@ export async function ensureUsdcTrustline(
     );
   }
 
+  // If an active address accessor is provided and already mismatched, abort immediately
+  if (options.getActiveAddress && options.getActiveAddress() !== signer.publicKey) {
+    throw new ObsoleteSigningIntentError({
+      generation: options.intentGeneration ?? 0,
+      activeGeneration: options.getActiveIntentGeneration?.() ?? 0,
+      expectedAddress: signer.publicKey,
+      currentAddress: options.getActiveAddress(),
+      message: "Trustline signing aborted: wallet account switched before signing.",
+    });
+  }
+
   const existing = options.readTrustline
     ? await options.readTrustline(signer.publicKey)
     : await readUsdcTrustline(
@@ -469,6 +491,22 @@ export async function ensureUsdcTrustline(
       address: signer.publicKey,
     });
 
+    // Drop late wallet responses from an obsolete intent or a switched account
+    // before anything reaches Horizon.
+    const activeGen = options.getActiveIntentGeneration?.();
+    const activeAddr = options.getActiveAddress?.();
+    if (
+      (options.intentGeneration !== undefined && activeGen !== undefined && activeGen !== options.intentGeneration) ||
+      (options.getActiveAddress && activeAddr !== signer.publicKey)
+    ) {
+      throw new ObsoleteSigningIntentError({
+        generation: options.intentGeneration ?? 0,
+        activeGeneration: activeGen ?? (options.intentGeneration ?? 0),
+        expectedAddress: signer.publicKey,
+        currentAddress: activeAddr ?? null,
+      });
+    }
+
     const signed = TransactionBuilder.fromXDR(signedTxXdr, NETWORK_PASSPHRASE);
       submittedHash = signed.hash().toString("hex");
       const submit =
@@ -480,6 +518,7 @@ export async function ensureUsdcTrustline(
       invalidateTrustlineRead(signer.publicKey);
       return { added: true, hash: result.hash || submittedHash };
     } catch (cause) {
+      if (isObsoleteSigningIntentError(cause)) throw cause;
       // Signed and sent but the outcome is unknown: never invite a resubmit.
       if (submittedHash && isUncertainSubmissionError(cause)) {
         throw new UncertainTrustlineSubmissionError(submittedHash, cause);
