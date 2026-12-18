@@ -28,6 +28,7 @@ import { reportingPoll, runWorkerLoop } from "../../lib/ops/heartbeat";
 import { resolvePollJitterMs } from "../../lib/ops/poll-jitter";
 import { reconcileSettlements, type SettlementSyncResult } from "../../lib/server/settlement-index";
 import { reconcileVsIndex } from "../../lib/server/vs-index";
+import { reconcileAgentReputations } from "../../lib/agents/reputation";
 import {
   BackoffError,
   DependencyFailureError,
@@ -187,6 +188,25 @@ async function poll(): Promise<void> {
       return;
     }
     throw err;
+  }
+  if (!rawFees || typeof rawFees !== "object") return;
+  const fees = rawFees as { settlements: number; accruals: number; payouts: number; claims: number; fromLedger: number; toLedger: number; truncated?: boolean };
+  console.log(
+    `[sync]    settlements: ${fees.settlements} market(s), ${fees.accruals} accrual(s), ` +
+      `${fees.payouts} pull payout(s), ${fees.claims} fee claim(s) · ` +
+      `ledgers ${fees.fromLedger}→${fees.toLedger}${fees.truncated ? " (truncated — will resume)" : ""}`,
+  );
+
+  // Reputation is a projection over the settlements just reconciled. It is
+  // display-only, so a failure here must never redden the sync pass that keeps
+  // the market index fresh — the next poll recomputes from the same rows.
+  try {
+    const reputation = await reconcileAgentReputations();
+    console.log(
+      `[sync]    reputation: ${reputation.scanned} agent(s) scanned, ${reputation.updated} updated`,
+    );
+  } catch (err) {
+    console.warn("[sync] reputation reconcile failed (observational — will retry next poll):", err);
   }
 }
 
