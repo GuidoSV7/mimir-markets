@@ -142,7 +142,7 @@ export function VsErrorState({
         <button
           type="button"
           onClick={onRetry}
-          className="self-start rounded-md border border-red-300 bg-white px-3 py-1.5 text-sm font-medium text-red-700 transition colors hover:bg-red-100"
+          className="self-start rounded-md border border-red-300 bg-white px-3 py-1.5 text-sm font-medium text-red-700 transition-colors hover:bg-red-100"
         >
           {retryLabel}
         </button>
