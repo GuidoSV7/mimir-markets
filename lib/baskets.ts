@@ -210,9 +210,7 @@ export function subscriptionMessage(args: {
  * tests and non-server code can verify the curated-basket guard without pulling
  * in lib/server/basket-directory which carries `import "server-only"`.
  *
- * This list must stay in sync with BASKET_DEFINITIONS in
- * lib/server/basket-directory.ts — a schema-backlog-style test in
- * tests/node/basket-ownership.test.ts pins the correspondence.
+ * This list must stay in sync with the basket directory.
  */
 export const CURATED_BASKET_IDS: readonly string[] = [
   "council-core",
@@ -231,6 +229,7 @@ export interface BasketAgentWeight {
   /** Per-period returns for this member, as decimals (e.g. 0.01 = +1%). */
   returns: number[];
 }
+
 export interface BasketReturnPoint { timestamp: number; returnsBps: Record<string, number> }
 export interface BasketPolicy { maxSingleAgentBps: number; maxCategoryBps: number; staleSignalAction: "skip" | "pause"; failedCopyAction: "keep_idle" | "pause" }
 export interface BasketSnapshot { timestamp: number; navAtomic: bigint; drawdownBps: number }
