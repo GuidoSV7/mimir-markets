@@ -39,9 +39,20 @@ export default function Confetti({ active }: { active: boolean }) {
       setParticles([]);
       return;
     }
+
+    const mediaQuery =
+      typeof window !== "undefined"
+        ? window.matchMedia("(prefers-reduced-motion: reduce)")
+        : null;
+
+    if (mediaQuery?.matches) {
+      setParticles([]);
+      return;
+    }
+
     setParticles(
       Array.from({ length: PARTICLE_COUNT }, (_, i) => ({
-        id,
+        id: i,
         left: `${Math.random() * 100}%`,
         width: 5 + Math.random() * 10,
         height: 5 + Math.random() * 10,
