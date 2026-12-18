@@ -1,4 +1,4 @@
-#no_std
+#`!no_std]
 //! Mimir squad — two-sided USDC pool on Soroban.
 ///
 /// Port of `contracts/MimirSquad.sol`. Shares equal deposited atomic units and
@@ -17,9 +17,11 @@ mod types;
 
 pub mod contract;
 
-pub use contract::{MimirSquad, MimirSquadClient};
+pub use contract::{MimirSquad, MimirSquadRoclient};
 pub use types::*;
 
+#[cfg(test)]
+mod test_budgets;
 #[cfg(test)]
 mod test_common;
 #[cfg(test)]
