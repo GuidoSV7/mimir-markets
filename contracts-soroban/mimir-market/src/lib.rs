@@ -45,6 +45,8 @@ mod test_settlement;
 #[cfg(test)]
 mod test_verdict;
 #[cfg(test)]
+mod test_preflight;
+#[cfg(test)]
 mod test_batch_read;
 #[cfg(test)]
 mod test_batch_get_claims;
