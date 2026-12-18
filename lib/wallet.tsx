@@ -54,10 +54,23 @@ import {
   labelFor,
   shapeWalletOptions,
   subtitleFor,
+  checkWalletSigningCapability,
+  getWalletCapabilityReport,
   supportsAuthEntrySigning,
-  supportsMessageSigning,
+  type WalletCapabilityCheckResult,
+  type WalletCapabilityReport,
+  type WalletSigningMethod,
+
   type ShapedWallet,
 } from "./wallet-connectors";
+
+export {
+  checkWalletSigningCapability,
+  getWalletCapabilityReport,
+  type WalletCapabilityCheckResult,
+  type WalletCapabilityReport,
+  type WalletSigningMethod,
+};
 import { walletRowLabel } from "./wallet-aria";
 import { ObsoleteSigningIntentError, isObsoleteSigningIntentError } from "./wallet-signing-intent";
 
@@ -395,6 +408,18 @@ export interface WalletContextValue {
   /** The connected wallet cannot co-sign auth entries. */
   canSignAuthEntries: boolean;
 
+  /** Explicit signing capability report for the currently selected connector. */
+  capabilities: WalletCapabilityReport;
+
+  /**
+   * Check whether the selected connector supports the required signing method
+   * before starting a transaction. Returns a safe unsupported-method result
+   * without requesting a signature from the wallet.
+   */
+  checkTransactionCapability: (
+    requiredMethod?: WalletSigningMethod,
+  ) => WalletCapabilityCheckResult;
+
   /** Set when the wallet reports a different network than Mimir submits to. */
   networkWarning: string | null;
 
@@ -578,6 +603,9 @@ const Ctx = createContext<WalletContextValue>({
   walletName: null,
   canSignMessages: false,
   canSignAuthEntries: false,
+  capabilities: getWalletCapabilityReport(null, null),
+  checkTransactionCapability: (requiredMethod = "signTransaction") =>
+    checkWalletSigningCapability(null, requiredMethod, null),
   networkWarning: null,
   wallets: [],
   pendingTrustlineIntent: null,
@@ -906,6 +934,9 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
     });
   }, [address]);
 
+  const walletNameRef = useRef<string | null>(null);
+  walletNameRef.current = walletName;
+
   /**
    * Restore a previous session without prompting.
    *
@@ -1178,6 +1209,14 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
 
   const signAuthEntry = useCallback<SignAuthEntry>(
     async (authEntry, opts) => {
+      const capability = checkWalletSigningCapability(
+        walletIdRef.current,
+        "signAuthEntry",
+        walletNameRef.current,
+      );
+      if (!capability.supported) {
+        throw new Error(capability.reason);
+      }
       // An auth-entry signature must never proceed after the wallet has
       // disconnected or the provider state has been cleared.
       const activeAddress = addressRef.current;
@@ -1237,6 +1276,14 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
   );
 
   const signMessage = useCallback(async (message: string) => {
+    const capability = checkWalletSigningCapability(
+      walletIdRef.current,
+      "signMessage",
+      walletNameRef.current,
+    );
+    if (!capability.supported) {
+      throw new Error(capability.reason);
+    }
     // Off-chain signatures are still wallet actions and must not use a stale
     // address after disconnect.
     const activeAddress = addressRef.current;
@@ -1442,6 +1489,8 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
     setIntentGeneration(intentGenerationRef.current);
     setTransactionState("disconnected");
 
+    walletNameRef.current = null;
+
     setAddress(null);
     setWalletId(null);
     setWalletName(null);
@@ -1550,6 +1599,21 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
     setTransactionState((prev) => (prev === "uncertain-submission" ? null : prev));
   }, []);
 
+  const capabilities = useMemo(
+    () => getWalletCapabilityReport(walletId, walletName),
+    [walletId, walletName],
+  );
+
+  const checkTransactionCapability = useCallback(
+    (requiredMethod: WalletSigningMethod = "signTransaction") =>
+      checkWalletSigningCapability(
+        walletIdRef.current,
+        requiredMethod,
+        walletNameRef.current,
+      ),
+    [],
+  );
+
   const value = useMemo<WalletContextValue>(
     () => ({
       address,
@@ -1563,8 +1627,10 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
       signMessage,
       signer,
       walletName,
-      canSignMessages: supportsMessageSigning(walletId),
-      canSignAuthEntries: supportsAuthEntrySigning(walletId),
+      canSignMessages: capabilities.methods.signMessage,
+      canSignAuthEntries: capabilities.methods.signAuthEntry,
+      capabilities,
+      checkTransactionCapability,
       networkWarning,
       transactionState,
       sessionRevision,
@@ -1595,6 +1661,8 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
       signer,
       walletName,
       walletId,
+      capabilities,
+      checkTransactionCapability,
       networkWarning,
       transactionState,
       sessionRevision,
