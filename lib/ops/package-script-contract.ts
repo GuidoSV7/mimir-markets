@@ -138,6 +138,11 @@ export const REVIEWED_PACKAGE_SCRIPTS: Readonly<Record<string, ReviewedScriptSpe
     category: "test",
     supportsArgForwarding: true,
   },
+  "oracle:scenarios": {
+    command: "tsx scripts/oracle-outage-scenarios.ts",
+    category: "ops",
+    supportsArgForwarding: false,
+  },
   "release:check-plan": {
     command: "tsx scripts/release-check-plan.ts",
     category: "release",

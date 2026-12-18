@@ -88,7 +88,8 @@
     "migrate:verify": "tsx scripts/migrate.ts verify",
     "test:visual": "playwright test --config=playwright.visual.config.ts",
     "test:visual:update": "playwright test --config=playwright.visual.config.ts --update-snapshots",
-    "release:check-plan": "tsx scripts/release-check-plan.ts"
+    "release:check-plan": "tsx scripts/release-check-plan.ts",
+    "oracle:scenarios": "tsx scripts/oracle-outage-scenarios.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.52.0",
