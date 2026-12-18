@@ -433,6 +433,7 @@ export default function VSDetailPage() {
     beginChallengeRecovery,
     checkChallengeRecovery,
     dismissChallengeRecovery,
+    expiry,
   } = useVsDetail({ vsId, address, inviteKey, isSampleVS });
 
   /**
@@ -739,7 +740,22 @@ export default function VSDetailPage() {
     !isSampleVS &&
     !missingPrivateInvite &&
     isVSJoinable(vs, address) &&
+    // Expiry is a ledger timestamp. Only offer the stake form when the latest
+    // observation can still back that promise; on-chain time is authoritative.
+    expiry.challengeable &&
     isConnected;
+  /**
+   * True when the browser alone would allow a join but the observed ledger
+   * context is too old (or the clocks disagree). Fail closed and ask for a
+   * refresh instead of implying the challenge window is still open.
+   */
+  const expiryBlocksJoin =
+    !isSampleVS &&
+    !missingPrivateInvite &&
+    isConnected &&
+    (vs.state === "open" || vs.state === "accepted") &&
+    isVSJoinable(vs, address) &&
+    !expiry.challengeable;
   const acceptTrustlineGate = evaluateUsdcTrustlineGate({
     action: "accept",
     status: trustline.status,
@@ -1472,6 +1488,11 @@ export default function VSDetailPage() {
                         showPhaseBadge={false}
                         timeClassName="text-base sm:text-lg lg:text-xl"
                       />
+                      {expiry.estimateStale ? (
+                        <p className="mt-1 text-[10px] leading-snug text-pv-gold">
+                          {t("deadlineEstimateShort")}
+                        </p>
+                      ) : null}
                     </div>
                   </div>
                   <div className="flex min-h-[5.75rem] min-w-0 flex-col bg-pv-bg/55 px-4 py-3.5 sm:min-h-[6rem] sm:px-4 sm:py-4">
@@ -1682,6 +1703,25 @@ export default function VSDetailPage() {
                   onCheckStatus={() => void checkChallengeRecovery()}
                   onDismiss={dismissChallengeRecovery}
                 />
+              )}
+
+              {expiryBlocksJoin && (
+                <GlassCard glass className="!rounded-2xl border border-pv-gold/25">
+                  <div className="text-sm font-semibold text-pv-gold">
+                    {t("deadlineEstimateStaleTitle")}
+                  </div>
+                  <p className="mt-1 text-sm text-pv-muted">
+                    {t("deadlineEstimateStaleDescription")}
+                  </p>
+                  <Button
+                    variant="ghost"
+                    fullWidth={false}
+                    className="mt-3"
+                    onClick={() => void refreshVs()}
+                  >
+                    {t("deadlineEstimateRefresh")}
+                  </Button>
+                </GlassCard>
               )}
 
               {/* A brand-new Stellar account cannot hold USDC until it trusts the

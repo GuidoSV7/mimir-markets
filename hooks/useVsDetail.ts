@@ -32,21 +32,17 @@
  *  7. **Dependency failure.** When `vsId` is invalid (NaN, ≤ 0) the hook
  *     moves into `dependency_failure` rather than firing empty requests.
  *
- *  8. **Uncertain challenge recovery.** A user-signed `challenge_claim` whose
- *     outcome was never observed (pending receipt, or an error carrying a tx
- *     hash) is recorded via `beginChallengeRecovery` and exposed as
- *     `challengeRecovery`.  The hook runs bounded status checks against the
- *     hash (`CHALLENGE_RECOVERY_MAX_STATUS_CHECKS`), persists the record in
- *     localStorage so it survives reloads, and `isChallengeRecoveryBlocking`
- *     lets the page hide any second stake action until the outcome is known.
- *     Recovery never resubmits — the Soroban contract state stays
- *     authoritative.
+ *  8. **Ledger-observed expiry.** The returned `expiry` evaluates the deadline
+ *     against the latest observation (with the server clock reconstructed from
+ *     the freshness metadata) instead of the browser clock alone. It reports
+ *     `estimateStale` when the observation aged out, the index is stale or the
+ *     clocks disagree, and only sets `challengeable` for a fresh open window.
  *
  * The hook is purely logic.  No JSX, no toast side-effects — all of that stays
  * in the page component so the boundary between state and rendering is clear.
  */
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { getVSFull } from "@/lib/contract";
 import { getPendingVS } from "@/lib/pending-vs";
@@ -74,6 +70,12 @@ import {
   VS_DETAIL_MAX_ATTEMPTS,
 } from "@/lib/vs-detail-state";
 import { getNextPollDelay } from "@/lib/poll-schedule";
+import {
+  evaluateMarketExpiry,
+  observationFromFreshness,
+  type ExpiryObservation,
+  type MarketExpiry,
+} from "@/lib/market-expiry";
 import type { VSData } from "@/lib/contract";
 import type { VSCacheFreshness } from "@/lib/vs-freshness";
 
@@ -167,16 +169,16 @@ export interface UseVsDetailResult {
   activityLoading: boolean;
   /** Error message from the last activity fetch, or null. */
   activityError: string | null;
-  /**
-   * Recovery record for a challenge submission whose outcome is unknown, or
-   * null. While `isChallengeRecoveryBlocking(challengeRecovery)` holds, the
-   * page must not present a second stake action.
-   */
   /** Address whose trustline authorization was just cleared, so submit can say so. */
   authorizationClearedFor: string | null;
   intentReview: ChallengeIntentReview | null;
   captureChallengeIntent: () => ChallengeIntentReview | null;
   clearChallengeIntent: () => void;
+  /**
+   * Recovery record for a challenge submission whose outcome is unknown, or
+   * null. While `isChallengeRecoveryBlocking(challengeRecovery)` holds, the
+   * page must not present a second stake action.
+   */
   challengeRecovery: ChallengeRecoveryRecord | null;
   /** True while a bounded recovery status check is in flight. */
   challengeRecoveryChecking: boolean;
@@ -186,6 +188,13 @@ export interface UseVsDetailResult {
   checkChallengeRecovery: () => Promise<void>;
   /** Clear a resolved (or expired) recovery record. No-op while blocking. */
   dismissChallengeRecovery: () => void;
+  /**
+   * Deadline estimate evaluated against the latest observed ledger context.
+   * `estimateStale` is true when the observation aged out, the read index is
+   * stale or the browser clock disagrees with the server clock, and
+   * `challengeable` is only true for a fresh, open observation.
+   */
+  expiry: MarketExpiry;
 }
 
 /**
@@ -237,6 +246,14 @@ export function useVsDetail({
   const [cache, setCache] = useState<VSCacheFreshness | null>(null);
   const [fetchAttempts, setFetchAttempts] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
+
+  // ── Observed ledger context ───────────────────────────────────────────────
+  //
+  // Expiry is a ledger timestamp. We can only observe it through a read, so the
+  // hook records when the snapshot arrived and evaluates the deadline against
+  // that observation instead of trusting the browser clock on its own.
+  const [expiryObservation, setExpiryObservation] = useState<ExpiryObservation | null>(null);
+  const [expiryClockMs, setExpiryClockMs] = useState<number>(() => Date.now());
 
   /**
    * Consecutive failure count used to back off the polling interval.
@@ -347,6 +364,8 @@ export function useVsDetail({
       setFetchAttempts(0);
       consecutiveFailuresRef.current = 0;
       setRefreshing(false);
+      setExpiryObservation(null);
+      setExpiryClockMs(Date.now());
       setPhase(isValidVsId(vsId) ? "loading" : "invalid");
       setActivity([]);
       setActivityLoading(false);
@@ -381,6 +400,12 @@ export function useVsDetail({
         }
         setVs(data);
         setCache(null);
+        setExpiryObservation({
+          source: "sample",
+          receivedAtMs: Date.now(),
+          serverNowMs: null,
+          freshness: null,
+        });
         setPhase("ready");
         return;
       }
@@ -413,6 +438,9 @@ export function useVsDetail({
             return snapshot.item!;
           });
           setCache(snapshot.cache ?? null);
+          setExpiryObservation(
+            observationFromFreshness(snapshot.cache ?? null, Date.now())
+          );
           setFetchAttempts(0);
           consecutiveFailuresRef.current = 0;
           setPhase("ready");
@@ -426,6 +454,14 @@ export function useVsDetail({
           if (myGeneration !== generationRef.current) return;
           setVs(pending);
           setCache(null);
+          // Optimistic local state is not a ledger observation: the deadline is
+          // shown as an estimate until the first on-chain read lands.
+          setExpiryObservation({
+            source: "local_draft",
+            receivedAtMs: Date.now(),
+            serverNowMs: null,
+            freshness: null,
+          });
           consecutiveFailuresRef.current = 0;
           setPhase("ready");
           setRefreshing(false);
@@ -737,6 +773,28 @@ export function useVsDetail({
       setAuthorizationClearedFor(address ?? null);
     }
   }, [address]);
+  // ── Expiry estimate ───────────────────────────────────────────────────────
+
+  // Keep the observation age (and the countdown used by consumers) moving even
+  // while no poll lands, so a backgrounded tab cannot keep an old estimate
+  // looking fresh.
+  useEffect(() => {
+    if (phase !== "ready" || !vs) return;
+    setExpiryClockMs(Date.now());
+    const interval = setInterval(() => setExpiryClockMs(Date.now()), 1000);
+    return () => clearInterval(interval);
+  }, [phase, vs]);
+
+  const expiry = useMemo(
+    () =>
+      evaluateMarketExpiry({
+        deadlineUnix: vs?.deadline ?? null,
+        nowMs: expiryClockMs,
+        observation: expiryObservation,
+        marketState: vs?.state ?? null,
+      }),
+    [vs?.deadline, vs?.state, expiryClockMs, expiryObservation]
+  );
 
   // ── Return ────────────────────────────────────────────────────────────────
 
@@ -762,6 +820,7 @@ export function useVsDetail({
     intentReview,
     captureChallengeIntent,
     clearChallengeIntent,
+    expiry,
   };
 }
 
