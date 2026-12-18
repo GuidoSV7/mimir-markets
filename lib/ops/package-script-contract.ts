@@ -138,6 +138,11 @@ export const REVIEWED_PACKAGE_SCRIPTS: Readonly<Record<string, ReviewedScriptSpe
     category: "test",
     supportsArgForwarding: true,
   },
+  "release:check-plan": {
+    command: "tsx scripts/release-check-plan.ts",
+    category: "release",
+    supportsArgForwarding: false,
+  },
   "test:visual:update": {
     command: "playwright test --config=playwright.visual.config.ts --update-snapshots",
     category: "test",
