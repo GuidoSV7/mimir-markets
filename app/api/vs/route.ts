@@ -36,6 +36,7 @@ const VALID_CATEGORY_IDS = new Set(CATEGORIES.map((c) => c.id));
 
 interface ParsedVsParams extends VsFeedOptions {
   forceRefresh: boolean;
+}
 
 export function parseVsListParams(searchParams: URLSearchParams): 
   | { kind: "ok"; params: ParsedVsParams }
@@ -43,6 +44,7 @@ export function parseVsListParams(searchParams: URLSearchParams):
   const refreshValue = searchParams.get("refresh");
   if (refreshValue && refreshValue !== "1") {
     return { kind: "error", ...apiError("invalid_request", "refresh must be 1 when provided", { field: "refresh" }) };
+  }
   const forceRefresh = refreshValue === "1";
 
   const cursorValue = searchParams.get("cursor");
@@ -58,16 +60,19 @@ export function parseVsListParams(searchParams: URLSearchParams):
   const category = categoryRaw ? categoryRaw.trim() : undefined;
   if (category !== undefined && !VALID_CATEGORY_IDS.has(category)) {
     return { kind: "error", ...apiError("invalid_request", "invalid category", { field: "category" }) };
+  }
 
   const stateValues = searchParams.getAll("state");
   const states = stateValues.length > 0 ? stateValues : undefined;
   if (states !== undefined && states.some((s) => !VALID_STATES.includes(s as VsState))) {
     return { kind: "error", ...apiError("invalid_request", "invalid state", { field: "state" }) };
+  }
 
   const creatorRaw = searchParams.get("creator");
   const creator = creatorRaw === null ? undefined : creatorRaw.trim();
   if (creator !== undefined && creator.length === 0) {
     return { kind: "error", ...apiError("invalid_request", "creator must be a non-empty address", { field: "creator" }) };
+  }
 
   const providedSort = searchParams.get("sort");
   const sortRaw = (providedSort ?? "newest").toLowerCase();
