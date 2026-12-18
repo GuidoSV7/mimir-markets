@@ -1,7 +1,7 @@
 /**
  * Focused tests for #894 — duplicate basket members with conflicting weights.
  */
-import { describe, expect, it } from "node:test";
+import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   BasketValidationError,

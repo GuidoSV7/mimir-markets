@@ -6,76 +6,63 @@
  * not a user-facing API, so every handler is gated on the `internal_worker` tier
  * and the shared `CRON_SECRET` — the same pattern as the cron routes. An unset
  * `CRON_SECRET` refuses rather than waving callers through.
- *
- * Observation freshness (trusted ledger, observation time, known gaps) is
- * exposed through the shared response schema so the review queue reports the
- * same meaning as the feed, detail and performance endpoints.
+ * GET query parameters must be single-valued; repeated keys are rejected instead
+ * of silently selecting one occurrence.
  */
 
-import { createHash } from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { authorizeRequest } from "@/lib/api/policy";
 import { apiError } from "@/lib/api/errors";
-import { isDbConfigured } from "@/lib/db";
 import {
   isDbConfigured,
   claimProposalForReview,
   completeProposalReview,
   cancelProposal,
-  getProposalById,
   markProposalDependencyFailed,
   markStaleProposals,
   recordProposalReviewDecision,
   updateProposalReviewStatus,
   listProposalsForReview,
   getProposal,
+  getProposalById,
+  getProposalBacklogTriage,
   REVIEW_STATUSES,
   type ReviewStatus,
   type MarketProposalRow,
 } from "@/lib/db";
 import {
+  validateSignedWindow,
+  validateReviewRevision,
   enrichProposalWithExpiry,
   resolveProposalExpiry,
   resolveProposalExpiryPolicyRevision,
   toCanonicalUtc,
   type ProposalExpiryResolution,
 } from "@/lib/signed-window";
+import {
+  decisionForReviewStatus,
+  defaultReasonCodeForDecision,
+  isProposalReviewReasonCode,
+  type ProposalReviewReasonCode,
+} from "@/lib/proposal-review-history";
 
 export const runtime = "nodejs";
 
 const ROUTE = "/api/proposals/review";
 
 /**
- * Shared observation-freshness block. Every read endpoint reports the same
- * three fields with the same meaning so consumers can compare freshness across
- * feed, detail, performance and review responses.
- *
- * - trustedLedger: the ledger sequence the data was last verified against, or
- *   null when no trusted ledger has been observed yet.
- * - observedAt: ISO-8601 timestamp of the observation, or null when unknown.
- * - knownGaps: ledger ranges or conditions known to be missing from the index;
- *   empty when the observation is complete.
+ * Normalize a freshness input into the shared observation-freshness shape
+ * (see lib/api/schema.ts). Invalid ledgers and timestamps collapse to null and
+ * gaps are coerced to a clean string array.
  */
-export interface ObservationFreshness {
-  trustedLedger: number | null;
-  observedAt: string | null;
-  knownGaps: string[];
-}
-
-/**
- * Normalize an arbitrary freshness input into the shared schema. Invalid
- * ledger numbers and timestamps collapse to null rather than leaking raw
- * values, and gaps are coerced to a clean string array.
- */
-export function buildObservationFreshness(input: {
+function buildObservationFreshness(input: {
   trustedLedger?: unknown;
   observedAt?: unknown;
   knownGaps?: unknown;
-} | null | undefined): ObservationFreshness {
+} | null | undefined): { trustedLedger: number | null; observedAt: string | null; knownGaps: string[] } {
   const ledger = input?.trustedLedger;
   const trustedLedger =
     typeof ledger === "number" && Number.isInteger(ledger) && ledger >= 0 ? ledger : null;
-
   let observedAt: string | null = null;
   const at = input?.observedAt;
   if (typeof at === "string" && at !== "" && !Number.isNaN(Date.parse(at))) {
@@ -83,12 +70,10 @@ export function buildObservationFreshness(input: {
   } else if (at instanceof Date && !Number.isNaN(at.getTime())) {
     observedAt = at.toISOString();
   }
-
-  const gaps = Array.isArray(input?.knownGaps)
+  const knownGaps = Array.isArray(input?.knownGaps)
     ? (input!.knownGaps as unknown[]).filter((g): g is string => typeof g === "string" && g !== "")
     : [];
-
-  return { trustedLedger, observedAt, knownGaps: gaps };
+  return { trustedLedger, observedAt, knownGaps };
 }
 
 function json(data: unknown, status = 200): NextResponse {
@@ -156,6 +141,20 @@ function expiredProposalResponse(
   });
 }
 
+function invalidTransition(
+  message: string,
+  proposalId: string,
+  existing: Record<string, unknown>,
+  expiry: ProposalExpiryResolution,
+): NextResponse {
+  return errorResponse(message, 409, {
+    code: "invalid_state_transition",
+    proposalId,
+    status: existing.review_status ?? null,
+    ...expiryEnvelope(expiry),
+  });
+}
+
 /**
  * Return a machine-readable `apiError` envelope with the given status.
  *
@@ -187,6 +186,10 @@ async function requireAuth(request: NextRequest): Promise<NextResponse | null> {
   const nonce = request.headers.get("x-mimir-nonce") ?? request.headers.get("x-nonce");
   const expiresAtHeader = request.headers.get("x-mimir-expires-at") ?? request.headers.get("x-expires-at");
   const url = new URL(request.url);
+  // A repeated window parameter must not silently pick one occurrence.
+  if (["nonce", "expiresAt", "expires_at"].some((key) => url.searchParams.getAll(key).length > 1)) {
+    return errorResponse("Duplicate query parameters are not allowed", 400);
+  }
   const nonceParam = url.searchParams.get("nonce");
   const expiresAtParam = url.searchParams.get("expiresAt") ?? url.searchParams.get("expires_at");
 
@@ -218,6 +221,27 @@ function requireString(value: unknown): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+/**
+ * Compute the current review revision for a proposal.
+ *
+ * An unreviewed or queued/in-review proposal is at revision 0.
+ * Once a review decision has been recorded (approved, rejected, or decided review),
+ * the revision advances to 1. An explicit numeric revision field on the record
+ * is preferred when present.
+ */
+export function getProposalRevision(proposal: MarketProposalRow): number {
+  if (typeof (proposal as unknown as { revision?: number }).revision === "number") {
+    return (proposal as unknown as { revision?: number }).revision!;
+  }
+  const isDecided =
+    proposal.reviewed_at !== null ||
+    proposal.review_status === "approved" ||
+    proposal.review_status === "rejected" ||
+    (proposal as unknown as { review?: string }).review === "agree" ||
+    (proposal as unknown as { review?: string }).review === "disagree";
+  return isDecided ? 1 : 0;
+}
+
 export async function GET(request: NextRequest): Promise<NextResponse> {
   const denied = await requireAuth(request);
   if (denied) return denied;
@@ -232,9 +256,12 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     return errorResponse("Database not configured", 503);
   }
 
-  const { searchParams } = new URL(request.url);
-  const proposalIdRaw = searchParams.get("proposalId") ?? searchParams.get("proposal_id");
-  const statusRaw = searchParams.get("status");
+  const exportType = searchParams.get("export");
+  const isTriage =
+    exportType === "triage" ||
+    searchParams.get("view") === "triage" ||
+    searchParams.get("triage") === "true";
+
   const limitRaw = searchParams.get("limit");
   const offsetRaw = searchParams.get("offset");
   const limit = parseIntParam(limitRaw);
@@ -250,6 +277,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     }
   }
 
+  const proposalIdRaw = searchParams.get("proposalId") ?? searchParams.get("proposal_id");
   const statusRaw = searchParams.get("status");
 
   let status: ReviewStatus | null = null;
@@ -280,18 +308,17 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     }
 
     const result = await listProposalsForReview({ status, limit, offset });
-    const freshness = buildObservationFreshness(
-      (result as { freshness?: unknown }).freshness as Parameters<typeof buildObservationFreshness>[0],
-    );
     return json({
       proposals: result.proposals,
       limit: result.limit,
       offset: result.offset,
-      freshness,
+      policyRevision: result.policyRevision,
+      evaluatedAtUtc: result.evaluatedAtUtc,
+      freshness: buildObservationFreshness((result as { freshness?: unknown }).freshness as never),
     });
   } catch (err) {
     console.error("[proposals/review] GET error:", err);
-    return internalErrorResponse(500);
+    return errorResponse(err instanceof Error ? err.message : "Internal error", 500);
   }
 }
 
@@ -310,12 +337,28 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     return errorResponse("Invalid JSON body", 400);
   }
 
-  const { action, proposalId, reviewer, approve, reason, reasonCode, privateNote, supersededByProposalId } = body as {
+  const {
+    action,
+    proposalId,
+    reviewer,
+    approve,
+    reason,
+    nonce,
+    expiresAt,
+    expectedRevision,
+    reasonCode,
+    privateNote,
+    supersededByProposalId,
+  } = (body ?? {}) as {
     action: "claim" | "complete" | "cancel" | "supersede" | "expire" | "mark_stale" | "mark_dependency_failed";
     proposalId?: string;
     reviewer?: string;
     approve?: boolean;
     reason?: string;
+    nonce?: unknown;
+    expiresAt?: unknown;
+    expectedRevision?: unknown;
+    expires_at?: unknown;
     reasonCode?: string;
     privateNote?: string;
     supersededByProposalId?: string;
@@ -324,10 +367,11 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   if (
     typeof body === "object" &&
     body !== null &&
-    ("nonce" in body || "expiresAt" in body || "expires_at" in body)
+    "expires_at" in body &&
+    !("expiresAt" in body)
   ) {
     const b = body as Record<string, unknown>;
-    const windowResult = validateSignedWindow(b.nonce, b.expiresAt ?? b.expires_at);
+    const windowResult = validateSignedWindow(b.nonce, b.expires_at);
     if (!windowResult.ok) {
       return json({ error: { message: windowResult.message, code: windowResult.code, field: windowResult.field } }, 400);
     }
@@ -337,12 +381,51 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     return errorResponse("Missing action", 400);
   }
 
+  if (nonce !== undefined || expiresAt !== undefined) {
+    const windowResult = validateSignedWindow(nonce, expiresAt);
+    if (!windowResult.ok) {
+      const err = apiError(windowResult.code, windowResult.message, { field: windowResult.field });
+      return NextResponse.json(err.body, { status: err.status, headers: err.headers });
+    }
+  }
+
+  if (expectedRevision !== undefined) {
+    const formatCheck = validateReviewRevision(expectedRevision);
+    if (!formatCheck.ok) {
+      const err = apiError(formatCheck.code, formatCheck.message, { field: formatCheck.field });
+      return NextResponse.json(err.body, { status: err.status, headers: err.headers });
+    }
+    if (!proposalId) {
+      const err = apiError("invalid_request", "expectedRevision requires proposalId", {
+        field: "expectedRevision",
+      });
+      return NextResponse.json(err.body, { status: err.status, headers: err.headers });
+    }
+    const currentProposal = await getProposal(proposalId);
+    if (!currentProposal) {
+      const err = apiError("not_found", `Proposal not found: ${proposalId}`);
+      return NextResponse.json(err.body, { status: err.status, headers: err.headers });
+    }
+    const currentRevision = getProposalRevision(currentProposal);
+    const revCheck = validateReviewRevision(expectedRevision, currentRevision);
+    if (!revCheck.ok) {
+      const err = apiError(revCheck.code, revCheck.message, { field: revCheck.field });
+      return NextResponse.json(err.body, { status: err.status, headers: err.headers });
+    }
+  }
+
   let validatedReasonCode: ProposalReviewReasonCode | undefined;
   if (reasonCode !== undefined) {
     if (!isProposalReviewReasonCode(reasonCode)) {
       return errorResponse(`Invalid reasonCode: ${reasonCode}`, 400);
     }
     validatedReasonCode = reasonCode;
+  }
+  if (
+    (privateNote !== undefined && typeof privateNote !== "string") ||
+    (supersededByProposalId !== undefined && requireString(supersededByProposalId) === null)
+  ) {
+    return errorResponse("privateNote and supersededByProposalId must be strings", 400);
   }
 
   try {
@@ -352,64 +435,80 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         if (!proposalId || !reviewer) {
           return errorResponse("claim requires proposalId and reviewer", 400);
         }
-        const existing = await getProposalById(proposalId);
-        if (!existing) {
+        const live = await getProposalById(proposalId);
+        if (!live) {
           return absentProposalResponse(proposalId, nowMs);
         }
-        const expiry = resolveProposalExpiry(existing, { now: nowMs });
+        const expiry = resolveProposalExpiry(live, { now: nowMs });
         if (expiry.expired) {
-          return expiredProposalResponse(proposalId, existing, expiry);
+          return expiredProposalResponse(proposalId, live, expiry);
+        }
+        const existing = await getProposal(proposalId);
+        if (existing && getProposalRevision(existing) > 0) {
+          const err = apiError("conflict", "proposal review revision is stale: review decision already recorded", {
+            field: "expectedRevision",
+          });
+          return NextResponse.json(err.body, { status: err.status, headers: err.headers });
         }
         const ok = await claimProposalForReview(proposalId, reviewer);
         if (!ok) {
-          return errorResponse(
-            "Proposal not available for claim (not queued or already claimed)",
-            409,
-            {
-              code: "invalid_state_transition",
-              proposalId,
-              status: existing.review_status ?? null,
-              ...expiryEnvelope(expiry),
-            },
-          );
+          const refreshed = await getProposal(proposalId);
+          if (refreshed && getProposalRevision(refreshed) > 0) {
+            const err = apiError("conflict", "proposal review revision is stale: review decision already recorded", {
+              field: "expectedRevision",
+            });
+            return NextResponse.json(err.body, { status: err.status, headers: err.headers });
+          }
+          return invalidTransition("Proposal not available for claim (not queued or already claimed)", proposalId, live, expiry);
         }
-        return json({
-          success: true,
-          proposalId,
-          status: "in_review",
-          ...expiryEnvelope(expiry),
-        });
+        return json({ success: true, proposalId, status: "in_review", ...expiryEnvelope(expiry) });
       }
 
       case "complete": {
         if (!proposalId || !reviewer || typeof approve !== "boolean") {
           return errorResponse("complete requires proposalId, reviewer, and approve (boolean)", 400);
         }
-        const existing = await getProposalById(proposalId);
-        if (!existing) {
+        const live = await getProposalById(proposalId);
+        if (!live) {
           return absentProposalResponse(proposalId, nowMs);
         }
-        const expiry = resolveProposalExpiry(existing, { now: nowMs });
+        const expiry = resolveProposalExpiry(live, { now: nowMs });
         if (expiry.expired) {
-          return expiredProposalResponse(proposalId, existing, expiry);
+          return expiredProposalResponse(proposalId, live, expiry);
+        }
+        const existing = await getProposal(proposalId);
+        if (existing && getProposalRevision(existing) > 0) {
+          const err = apiError("conflict", "proposal review revision is stale: review decision already recorded", {
+            field: "expectedRevision",
+          });
+          return NextResponse.json(err.body, { status: err.status, headers: err.headers });
         }
         const ok = await completeProposalReview(proposalId, reviewer, approve);
         if (!ok) {
-          return errorResponse(
-            "Proposal not in review by this reviewer",
-            409,
-            {
-              code: "invalid_state_transition",
-              proposalId,
-              status: existing.review_status ?? null,
-              ...expiryEnvelope(expiry),
-            },
-          );
+          const refreshed = await getProposal(proposalId);
+          if (refreshed && getProposalRevision(refreshed) > 0) {
+            const err = apiError("conflict", "proposal review revision is stale: review decision already recorded", {
+              field: "expectedRevision",
+            });
+            return NextResponse.json(err.body, { status: err.status, headers: err.headers });
+          }
+          return invalidTransition("Proposal not in review by this reviewer", proposalId, live, expiry);
         }
+        const decision = approve ? "accepted" : "rejected";
+        const effectiveReasonCode = validatedReasonCode ?? defaultReasonCodeForDecision(decision);
+        await recordProposalReviewDecision({
+          proposalId,
+          decision,
+          reasonCode: effectiveReasonCode,
+          actorId: reviewer,
+          privateNote: privateNote ?? reason ?? null,
+        });
         return json({
           success: true,
           proposalId,
           status: approve ? "approved" : "rejected",
+          decision,
+          reasonCode: effectiveReasonCode,
           ...expiryEnvelope(expiry),
         });
       }
@@ -424,32 +523,93 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         if (!targetId || !cancelReason) {
           return errorResponse("cancel requires proposalId and reason", 400);
         }
-        const existing = await getProposalById(proposalId);
-        if (!existing) {
-          return absentProposalResponse(proposalId, nowMs);
+        const live = await getProposalById(targetId);
+        if (!live) {
+          return absentProposalResponse(targetId, nowMs);
         }
-        const expiry = resolveProposalExpiry(existing, { now: nowMs });
+        const expiry = resolveProposalExpiry(live, { now: nowMs });
         if (expiry.expired) {
-          return expiredProposalResponse(proposalId, existing, expiry);
+          return expiredProposalResponse(targetId, live, expiry);
         }
-        const ok = await cancelProposal(proposalId, reason);
+        const ok = await cancelProposal(targetId, cancelReason);
         if (!ok) {
-          return errorResponse(
-            "Proposal not cancellable (not queued or in_review)",
-            409,
-            {
-              code: "invalid_state_transition",
-              proposalId,
-              status: existing.review_status ?? null,
-              ...expiryEnvelope(expiry),
-            },
-          );
+          return invalidTransition("Proposal not cancellable (not queued or in_review)", targetId, live, expiry);
         }
+        const decision = supersededByProposalId ? "superseded" : "rejected";
+        const effectiveReasonCode =
+          validatedReasonCode ??
+          (supersededByProposalId ? "SUPERSEDED_BY_NEWER_PROPOSAL" : "CANCELLED_BY_OPERATOR");
+        await recordProposalReviewDecision({
+          proposalId: targetId,
+          decision,
+          reasonCode: effectiveReasonCode,
+          supersededByProposalId: supersededByProposalId ?? null,
+          actorId: reviewer ?? null,
+          privateNote: privateNote ?? cancelReason,
+        });
         return json({
           success: true,
-          proposalId,
+          proposalId: targetId,
           status: "cancelled",
+          decision,
+          reasonCode: effectiveReasonCode,
           ...expiryEnvelope(expiry),
+        });
+      }
+
+      case "supersede": {
+        const targetId = requireString(proposalId);
+        if (!targetId || !supersededByProposalId) {
+          return errorResponse("supersede requires proposalId and supersededByProposalId", 400);
+        }
+        const ok = await cancelProposal(targetId, reason ?? `superseded by ${supersededByProposalId}`);
+        if (!ok) {
+          return errorResponse("Proposal not superseding-eligible (not queued or in_review)", 409);
+        }
+        const effectiveReasonCode = validatedReasonCode ?? "SUPERSEDED_BY_NEWER_PROPOSAL";
+        await recordProposalReviewDecision({
+          proposalId: targetId,
+          decision: "superseded",
+          reasonCode: effectiveReasonCode,
+          supersededByProposalId,
+          actorId: reviewer ?? null,
+          privateNote: privateNote ?? reason ?? null,
+        });
+        return json({
+          success: true,
+          proposalId: targetId,
+          status: "cancelled",
+          decision: "superseded",
+          reasonCode: effectiveReasonCode,
+          supersededByProposalId,
+        });
+      }
+
+      case "expire": {
+        const targetId = requireString(proposalId);
+        if (!targetId) {
+          return errorResponse("expire requires proposalId", 400);
+        }
+        const effectiveReasonCode = validatedReasonCode ?? "REVIEW_DEADLINE_EXPIRED";
+        const ok = await updateProposalReviewStatus(targetId, "stale", {
+          failureReason: reason ?? effectiveReasonCode,
+        });
+        if (!ok) {
+          return errorResponse("Proposal not found or could not be expired", 409);
+        }
+        await recordProposalReviewDecision({
+          proposalId: targetId,
+          decision: "expired",
+          reasonCode: effectiveReasonCode,
+          actorId: reviewer ?? null,
+          privateNote: privateNote ?? reason ?? null,
+        });
+        return json({
+          success: true,
+          proposalId: targetId,
+          status: "stale",
+          decision: "expired",
+          reasonCode: effectiveReasonCode,
         });
       }
 
@@ -457,31 +617,32 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         if (!proposalId || !reason) {
           return errorResponse("mark_dependency_failed requires proposalId and reason", 400);
         }
-        const existing = await getProposalById(proposalId);
-        if (!existing) {
+        const live = await getProposalById(proposalId);
+        if (!live) {
           return absentProposalResponse(proposalId, nowMs);
         }
-        const expiry = resolveProposalExpiry(existing, { now: nowMs });
+        const expiry = resolveProposalExpiry(live, { now: nowMs });
         if (expiry.expired) {
-          return expiredProposalResponse(proposalId, existing, expiry);
+          return expiredProposalResponse(proposalId, live, expiry);
         }
         const ok = await markProposalDependencyFailed(proposalId, reason);
         if (!ok) {
-          return errorResponse(
-            "Proposal not in a state that can be marked as dependency_failed",
-            409,
-            {
-              code: "invalid_state_transition",
-              proposalId,
-              status: existing.review_status ?? null,
-              ...expiryEnvelope(expiry),
-            },
-          );
+          return invalidTransition("Proposal not in a state that can be marked as dependency_failed", proposalId, live, expiry);
         }
+        const effectiveReasonCode = validatedReasonCode ?? "DEPENDENCY_FAILED";
+        await recordProposalReviewDecision({
+          proposalId,
+          decision: "rejected",
+          reasonCode: effectiveReasonCode,
+          actorId: reviewer ?? null,
+          privateNote: privateNote ?? reason,
+        });
         return json({
           success: true,
           proposalId,
           status: "dependency_failed",
+          decision: "rejected",
+          reasonCode: effectiveReasonCode,
           ...expiryEnvelope(expiry),
         });
       }
@@ -504,7 +665,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     }
   } catch (err) {
     console.error("[proposals/review] Error:", err);
-    return internalErrorResponse(500);
+    return errorResponse(err instanceof Error ? err.message : "Internal error", 500);
   }
 }
 
@@ -523,11 +684,25 @@ export async function PATCH(request: NextRequest): Promise<NextResponse> {
     return errorResponse("Invalid JSON body", 400);
   }
 
-  const { proposalId, status, reviewer, failureReason, reasonCode, privateNote, supersededByProposalId } = body as {
+  const {
+    proposalId,
+    status,
+    reviewer,
+    failureReason,
+    nonce,
+    expiresAt,
+    expectedRevision,
+    reasonCode,
+    privateNote,
+    supersededByProposalId,
+  } = (body ?? {}) as {
     proposalId: string;
     status: ReviewStatus;
     reviewer?: string;
     failureReason?: string;
+    nonce?: unknown;
+    expiresAt?: unknown;
+    expectedRevision?: unknown;
     reasonCode?: string;
     privateNote?: string;
     supersededByProposalId?: string;
@@ -541,6 +716,33 @@ export async function PATCH(request: NextRequest): Promise<NextResponse> {
     return errorResponse(`Invalid status: ${status}`, 400);
   }
 
+  if (nonce !== undefined || expiresAt !== undefined) {
+    const windowResult = validateSignedWindow(nonce, expiresAt);
+    if (!windowResult.ok) {
+      const err = apiError(windowResult.code, windowResult.message, { field: windowResult.field });
+      return NextResponse.json(err.body, { status: err.status, headers: err.headers });
+    }
+  }
+
+  if (expectedRevision !== undefined) {
+    const formatCheck = validateReviewRevision(expectedRevision);
+    if (!formatCheck.ok) {
+      const err = apiError(formatCheck.code, formatCheck.message, { field: formatCheck.field });
+      return NextResponse.json(err.body, { status: err.status, headers: err.headers });
+    }
+    const currentProposal = await getProposal(proposalId);
+    if (!currentProposal) {
+      const err = apiError("not_found", `Proposal not found: ${proposalId}`);
+      return NextResponse.json(err.body, { status: err.status, headers: err.headers });
+    }
+    const currentRevision = getProposalRevision(currentProposal);
+    const revisionCheck = validateReviewRevision(expectedRevision, currentRevision);
+    if (!revisionCheck.ok) {
+      const err = apiError(revisionCheck.code, revisionCheck.message, { field: revisionCheck.field });
+      return NextResponse.json(err.body, { status: err.status, headers: err.headers });
+    }
+  }
+
   let validatedReasonCode: ProposalReviewReasonCode | undefined;
   if (reasonCode !== undefined) {
     if (!isProposalReviewReasonCode(reasonCode)) {
@@ -548,39 +750,61 @@ export async function PATCH(request: NextRequest): Promise<NextResponse> {
     }
     validatedReasonCode = reasonCode;
   }
+  if (
+    (privateNote !== undefined && typeof privateNote !== "string") ||
+    (supersededByProposalId !== undefined && requireString(supersededByProposalId) === null)
+  ) {
+    return errorResponse("privateNote and supersededByProposalId must be strings", 400);
+  }
 
   try {
     const nowMs = Date.now();
-    const existing = await getProposalById(proposalId);
-    if (!existing) {
+    const live = await getProposalById(proposalId);
+    if (!live) {
       return absentProposalResponse(proposalId, nowMs);
     }
-    const expiry = resolveProposalExpiry(existing, { now: nowMs });
+    const expiry = resolveProposalExpiry(live, { now: nowMs });
+    // Marking an expired proposal stale is the one transition expiry must allow.
     if (expiry.expired && status !== "stale") {
-      return expiredProposalResponse(proposalId, existing, expiry);
+      return expiredProposalResponse(proposalId, live, expiry);
     }
 
     const ok = await updateProposalReviewStatus(proposalId, status, { reviewer, failureReason });
     if (!ok) {
-      return errorResponse("Proposal not found or invalid state transition", 409, {
-        code: "invalid_state_transition",
+      const refreshed = await getProposal(proposalId);
+      if (refreshed && getProposalRevision(refreshed) > 0) {
+        const err = apiError("conflict", "proposal review revision is stale: review decision already recorded", {
+          field: "expectedRevision",
+        });
+        return NextResponse.json(err.body, { status: err.status, headers: err.headers });
+      }
+      return invalidTransition("Proposal not found or invalid state transition", proposalId, live, expiry);
+    }
+    const decision = decisionForReviewStatus(status, { supersededByProposalId });
+    if (decision) {
+      const effectiveReasonCode =
+        validatedReasonCode ??
+        (status === "dependency_failed"
+          ? "DEPENDENCY_FAILED"
+          : status === "cancelled" && !supersededByProposalId
+            ? "CANCELLED_BY_OPERATOR"
+            : defaultReasonCodeForDecision(decision));
+      await recordProposalReviewDecision({
         proposalId,
-        status: existing.review_status ?? null,
-        ...expiryEnvelope(expiry),
+        decision,
+        reasonCode: effectiveReasonCode,
+        supersededByProposalId: supersededByProposalId ?? null,
+        actorId: reviewer ?? null,
+        privateNote: privateNote ?? failureReason ?? null,
       });
     }
     const updatedExpiry =
       status === "stale"
-        ? resolveProposalExpiry({ ...existing, review_status: "stale" }, { now: nowMs })
+        ? resolveProposalExpiry({ ...live, review_status: "stale" }, { now: nowMs })
         : expiry;
-    return json({
-      success: true,
-      proposalId,
-      status,
-      ...expiryEnvelope(updatedExpiry),
-    });
+    return json({ success: true, proposalId, status, ...expiryEnvelope(updatedExpiry) });
   } catch (err) {
     console.error("[proposals/review] PATCH Error:", err);
-    return internalErrorResponse(500);
+    return errorResponse(err instanceof Error ? err.message : "Internal error", 500);
   }
 }

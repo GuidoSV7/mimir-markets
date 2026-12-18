@@ -356,12 +356,12 @@ test("createMarketCreationIntent in drafting binds candidate to identity and sta
 
   const candidates = parseDraftedCandidates(rawDrafts);
   assert.equal(candidates.length, 1);
-  assert.ok(candidates[0].statementDigest);
+  assert.ok(candidates[0].intentDigest);
   assert.ok(candidates[0].deduplicationId);
 
   const intent = createMarketCreationIntent(candidates[0], { qualityScore: 88 });
   assert.equal(intent.id, candidates[0].deduplicationId);
-  assert.equal(intent.statementDigest, candidates[0].statementDigest);
+  assert.equal(intent.statementDigest, candidates[0].intentDigest);
   assert.equal(intent.qualityScore, 88);
   assert.equal(intent.status, "draft");
 });

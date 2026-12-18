@@ -87,6 +87,7 @@ function context(overrides: Partial<CopyExecutionContext> = {}): CopyExecutionCo
       usedThisWeekUsdc: 0,
       openExposureUsdc: 0,
       realizedLossAtomic: "0",
+      principalAtRiskAtomic: "0",
     },
     existingClaimIds: new Set<number>(),
     ancestryAgentIds: ["agent-a"],

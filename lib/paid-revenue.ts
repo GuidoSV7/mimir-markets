@@ -20,8 +20,7 @@ import {
   getPaymentsRevenueSummary,
   type PaymentsRevenueSummary,
 } from "./db";
-import { USDC_DECIMALS, USDC_SYMBOL, unitsToUsdc } from "./usdc";
-import type { VerificationTrace } from "./x402/decision-trace";
+import { parseUsdcAtomic, USDC_DECIMALS, USDC_SYMBOL, unitsToUsdc } from "./usdc";
 import {
   X402_FRESHNESS_POLICY_VERSION,
   type X402FreshnessPolicy,
@@ -46,7 +45,7 @@ export interface PaymentEvent {
    * Included in the durable consumption record so a payment is consumed
    * against exactly one request identity.
    */
-  resourceDigest: string;
+  resourceDigest?: string;
   scheme: string;
   /**
    * CAIP-2, e.g. `stellar:testnet` — the value `X02_NETWORK` resolves to in
@@ -64,11 +63,6 @@ export interface PaymentEvent {
   paymentIdentifier: string;
   facilitator: string;
   settledAt: number;
-  /**
-   * Optional privacy-safe verification decision trace. Never persisted to the
-   * durable store; only surfaced on the in-memory view.
-   */
-  verificationTrace?: VerificationTrace;
   /** Applied verification freshness policy or version string */
   policy?: X402FreshnessPolicy | string;
   policyVersion?: string;
@@ -214,7 +208,7 @@ export function recordPayment(e: PaymentEvent): Promise<void> {
   // unique (network, payment_identifier) index makes a retry idempotent.
   return insertPayment({
     resource: enrichedEvent.resource,
-    resource_digest: enrichedEvent.resourceDigest,
+    resource_digest: enrichedEvent.resourceDigest ?? null,
     scheme: enrichedEvent.scheme,
     network: enrichedEvent.network,
     asset_address: enrichedEvent.assetAddress,
@@ -256,8 +250,6 @@ export interface RevenuePaymentView {
   seller: string | null;
   transactionHash: string | null;
   at: number;
-  /** Privacy-safe verification decision, present only for in-memory events. */
-  verification?: VerificationTrace;
   policy?: X402FreshnessPolicy;
   policyVersion?: string;
   observedAt?: number;
@@ -541,7 +533,6 @@ function inMemorySummary(limit: number, offset: number): RevenueSummary {
         seller: e.seller,
         transactionHash: e.transactionHash,
         at: e.settledAt,
-        ...(e.verificationTrace ? { verification: e.verificationTrace } : {}),
         ...(e.policy && typeof e.policy === "object" ? { policy: e.policy } : {}),
         ...(e.policyVersion ? { policyVersion: e.policyVersion } : {}),
         ...(e.observedAt ? { observedAt: e.observedAt } : {}),

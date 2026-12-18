@@ -442,82 +442,82 @@ const rule = (dimension: LimitRule["dimension"], limit: number): LimitRule => ({
   windowMs: 60_000,
 });
 
-test("requests are allowed up to the limit, then refused", () => {
+test("requests are allowed up to the limit, then refused", async () => {
   resetRateLimits();
   const rules = [rule("agent", 2)];
-  assert.equal(consume({ agentId: "a" }, rules, NOW).allowed, true);
-  assert.equal(consume({ agentId: "a" }, rules, NOW).allowed, true);
-  const third = consume({ agentId: "a" }, rules, NOW);
+  assert.equal((await consume({ agentId: "a" }, rules, NOW)).allowed, true);
+  assert.equal((await consume({ agentId: "a" }, rules, NOW)).allowed, true);
+  const third = await consume({ agentId: "a" }, rules, NOW);
   assert.equal(third.allowed, false);
   assert.equal(third.exceeded, "agent");
   assert.ok((third.retryAfterSeconds ?? 0) > 0);
 });
 
-test("the refusal names WHICH dimension was hit", () => {
+test("the refusal names WHICH dimension was hit", async () => {
   // "rate limited" alone cannot tell an agent whether to slow down or stop.
   resetRateLimits();
   const rules = [rule("ip", 100), rule("agent", 1)];
-  consume({ ip: "1.2.3.4", agentId: "a" }, rules, NOW);
-  const refused = consume({ ip: "1.2.3.4", agentId: "a" }, rules, NOW);
+  await consume({ ip: "1.2.3.4", agentId: "a" }, rules, NOW);
+  const refused = await consume({ ip: "1.2.3.4", agentId: "a" }, rules, NOW);
   assert.equal(refused.exceeded, "agent");
 });
 
-test("a refused request does not consume budget, so a burst cannot lock a key out", () => {
+test("a refused request does not consume budget, so a burst cannot lock a key out", async () => {
   resetRateLimits();
   const rules = [rule("agent", 1)];
-  consume({ agentId: "a" }, rules, NOW);
+  await consume({ agentId: "a" }, rules, NOW);
   // Ten refusals inside the window…
-  for (let i = 0; i < 10; i += 1) consume({ agentId: "a" }, rules, NOW);
+  for (let i = 0; i < 10; i += 1) await consume({ agentId: "a" }, rules, NOW);
   // …and the window still resets on schedule.
-  assert.equal(consume({ agentId: "a" }, rules, NOW + 60_001).allowed, true);
+  assert.equal((await consume({ agentId: "a" }, rules, NOW + 60_001)).allowed, true);
 });
 
-test("buckets are independent per key", () => {
+test("buckets are independent per key", async () => {
   resetRateLimits();
   const rules = [rule("agent", 1)];
-  assert.equal(consume({ agentId: "a" }, rules, NOW).allowed, true);
-  assert.equal(consume({ agentId: "b" }, rules, NOW).allowed, true);
-  assert.equal(consume({ agentId: "a" }, rules, NOW).allowed, false);
+  assert.equal((await consume({ agentId: "a" }, rules, NOW)).allowed, true);
+  assert.equal((await consume({ agentId: "b" }, rules, NOW)).allowed, true);
+  assert.equal((await consume({ agentId: "a" }, rules, NOW)).allowed, false);
 });
 
-test("a wallet key is case-insensitive", () => {
+test("a wallet key is case-insensitive", async () => {
   resetRateLimits();
   const rules = [rule("wallet", 1)];
-  consume({ wallet: OPERATOR }, rules, NOW);
-  assert.equal(consume({ wallet: OPERATOR.toLowerCase() }, rules, NOW).allowed, false);
+  await consume({ wallet: OPERATOR }, rules, NOW);
+  assert.equal((await consume({ wallet: OPERATOR.toLowerCase() }, rules, NOW)).allowed, false);
 });
 
-test("an absent dimension is not counted, so anonymous callers do not share a bucket", () => {
+test("an absent dimension is not counted, so anonymous callers do not share a bucket", async () => {
   // Substituting a placeholder would let one anonymous caller exhaust everyone.
   resetRateLimits();
   const rules = [rule("agent", 1)];
-  assert.equal(consume({ ip: "1.1.1.1" }, rules, NOW).allowed, true);
-  assert.equal(consume({ ip: "2.2.2.2" }, rules, NOW).allowed, true);
-  assert.equal(consume({ ip: "3.3.3.3" }, rules, NOW).allowed, true);
+  assert.equal((await consume({ ip: "1.1.1.1" }, rules, NOW)).allowed, true);
+  assert.equal((await consume({ ip: "2.2.2.2" }, rules, NOW)).allowed, true);
+  assert.equal((await consume({ ip: "3.3.3.3" }, rules, NOW)).allowed, true);
 });
 
-test("the window resets", () => {
+test("the window resets", async () => {
   resetRateLimits();
   const rules = [rule("agent", 1)];
-  consume({ agentId: "a" }, rules, NOW);
-  assert.equal(consume({ agentId: "a" }, rules, NOW + 59_999).allowed, false);
-  assert.equal(consume({ agentId: "a" }, rules, NOW + 60_000).allowed, true);
+  await consume({ agentId: "a" }, rules, NOW);
+  assert.equal((await consume({ agentId: "a" }, rules, NOW + 59_999)).allowed, false);
+  assert.equal((await consume({ agentId: "a" }, rules, NOW + 60_000)).allowed, true);
 });
 
-test("remaining reports the tightest bucket", () => {
+test("remaining reports the tightest bucket", async () => {
   resetRateLimits();
   const rules = [rule("ip", 100), rule("agent", 3)];
-  const decision = consume({ ip: "1.2.3.4", agentId: "a" }, rules, NOW);
+  const decision = await consume({ ip: "1.2.3.4", agentId: "a" }, rules, NOW);
   assert.equal(decision.remaining, 2);
 });
 
-test("peek does not consume", () => {
+test("peek does not consume", async () => {
   resetRateLimits();
   const rules = [rule("agent", 5)];
-  consume({ agentId: "a" }, rules, NOW);
-  const before = peek({ agentId: "a" }, rules, NOW);
-  peek({ agentId: "a" }, rules, NOW);
-  const after = peek({ agentId: "a" }, rules, NOW);
+  await consume({ agentId: "a" }, rules, NOW);
+  const before = await peek({ agentId: "a" }, rules, NOW);
+  await peek({ agentId: "a" }, rules, NOW);
+  const after = await peek({ agentId: "a" }, rules, NOW);
   assert.deepEqual(before, after);
   assert.equal(after.agent.used, 1);
   assert.equal(after.agent.limit, 5);

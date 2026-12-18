@@ -4,7 +4,7 @@ import test from "node:test";
 import {
   SIGNED_ACTION_MAX_TTL_MS,
   validateSignedWindow,
-} from "../../lib/signed-window.ts";
+} from "../../lib/signed-window";
 
 const NOW = 1_800_000_000_000;
 const NONCE = "nonce-aaaaaaaaaaaaaaaa";

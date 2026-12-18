@@ -19,8 +19,6 @@ import { NextResponse, type NextRequest } from "next/server";
 import { getReasoningFeed, getClaimById } from "@/lib/db";
 import { apiError } from "@/lib/api/errors";
 import { isReasoningStage, type EvidenceRef } from "@/lib/reasoning/schema";
-import { REASONING_TRACKS } from "@/lib/research/categories";
-import { AGENT_ID_PATTERN } from "@/lib/agents/registry";
 import {
   decodeReasoningCursor,
   encodeReasoningCursor,
@@ -29,9 +27,13 @@ import {
 
 export const dynamic = "force-dynamic";
 
-const MAX_FILTER_LENGTH = 128;
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
+import { REASONING_TRACKS } from "@/lib/reasoning/schema";
+import { AGENT_ID_PATTERN } from "@/lib/agents/registry";
+
+
+const MAX_FILTER_LENGTH = 128;
 
 interface FeedItem {
   eventId: string;
@@ -55,6 +57,17 @@ interface FeedItem {
   /** True when this was published before the agent took a position with money. */
   beforeStake: boolean;
   createdAt: number;
+}
+
+export type { ReasoningCursor as ReasoningFeedCursor };
+export { decodeReasoningCursor as decodeReasoningFeedCursor };
+export { encodeReasoningCursor as encodeReasoningFeedCursor };
+
+function parseLimit(raw: string | null): number {
+  if (!raw) return DEFAULT_LIMIT;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1) return DEFAULT_LIMIT;
+  return Math.min(n, MAX_LIMIT);
 }
 
 export interface ReasoningFilters {
@@ -99,17 +112,6 @@ export function parseReasoningFilters(searchParams: URLSearchParams): ReasoningF
   };
 }
 
-export type { ReasoningCursor as ReasoningFeedCursor };
-export { decodeReasoningCursor as decodeReasoningFeedCursor };
-export { encodeReasoningCursor as encodeReasoningFeedCursor };
-
-function parseLimit(raw: string | null): number {
-  if (!raw) return DEFAULT_LIMIT;
-  const n = Number(raw);
-  if (!Number.isInteger(n) || n < 1) return DEFAULT_LIMIT;
-  return Math.min(n, MAX_LIMIT);
-}
-
 function parseEvidence(json: string): EvidenceRef[] {
   try {
     const parsed = JSON.parse(json);
@@ -117,13 +119,6 @@ function parseEvidence(json: string): EvidenceRef[] {
   } catch {
     return [];
   }
-}
-
-function invalidRequest(field: string): NextResponse {
-  return NextResponse.json(
-    { error: "invalid_request", field },
-    { status: 400 },
-  );
 }
 
 /**
@@ -138,6 +133,13 @@ function notFound(): NextResponse {
   });
 }
 
+function invalidRequest(field: string): NextResponse {
+  return NextResponse.json(
+    { error: "invalid_request", field },
+    { status: 400 },
+  );
+}
+
 export async function GET(
   req: NextRequest,
   ctx: { params: Promise<{ id: string }> },
@@ -148,8 +150,7 @@ export async function GET(
     return NextResponse.json({ error: "invalid claim id" }, { status: 400 });
   }
 
-  const searchParams = req.nextUrl.searchParams;
-
+  const { searchParams } = req.nextUrl;
   const parsed = parseReasoningFilters(searchParams);
   if (!parsed.ok) {
     return invalidRequest(parsed.field);

@@ -38,12 +38,11 @@ test("handleThemeStorageEvent applies light theme and triggers callback", () => 
   // Mock global document if running in node environment without DOM
   const originalDocument = globalThis.document;
   const mockDataset: Record<string, string> = { theme: "dark" };
-  // @ts-expect-error mock document
   globalThis.document = {
     documentElement: {
       dataset: mockDataset,
     },
-  };
+  } as unknown as Document;
 
   try {
     let callbackTheme: Theme | null = null;
@@ -65,12 +64,11 @@ test("handleThemeStorageEvent applies light theme and triggers callback", () => 
 test("handleThemeStorageEvent applies dark theme and triggers callback", () => {
   const originalDocument = globalThis.document;
   const mockDataset: Record<string, string> = { theme: "light" };
-  // @ts-expect-error mock document
   globalThis.document = {
     documentElement: {
       dataset: mockDataset,
     },
-  };
+  } as unknown as Document;
 
   try {
     let callbackTheme: Theme | null = null;
@@ -94,20 +92,18 @@ test("handleThemeStorageEvent falls back to system theme when storage value is c
   const originalWindow = globalThis.window;
   const mockDataset: Record<string, string> = { theme: "dark" };
 
-  // @ts-expect-error mock document
   globalThis.document = {
     documentElement: {
       dataset: mockDataset,
     },
-  };
+  } as unknown as Document;
 
   // Mock window.matchMedia to prefer light
-  // @ts-expect-error mock window
   globalThis.window = {
     matchMedia: (query: string) => ({
       matches: query.includes("light"),
     }),
-  };
+  } as unknown as Window & typeof globalThis;
 
   try {
     let callbackTheme: Theme | null = null;

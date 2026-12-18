@@ -1,409 +1,159 @@
-import { describe, it, expect, beforeEach, afterEach } from 'node:test';
-import { assert } from 'node:assert';
+import assert from "node:assert/strict";
+import { afterEach, beforeEach, describe, it } from "node:test";
 
-// This test suite exercises the testnet funding helpers against a
-// fake Horizon/Friendbot implementation injected through the module's
-// minimal HTTP client seam. No network access is performed.
-
-// -----------------------------------------------------------------------------
-// Fake HTTP client
-// -----------------------------------------------------------------------------
-
-type Response = { status: number; body: unknown };
-
-interface RecordedRequest {
-  method: string;
-  url: string;
-  body?: unknown;
-}
-
-type Handler = (req: RecordedRequest) => Response | Promise<Response>;
-
-class FakeClient {
-  public requests: RecordedRequest[] = [];
-  private handlers: Handler[] = [];
-
-  on(handler: Handler): void {
-    this.handlers.push(handler);
-  }
-
-  async request(method: string, url: string, body?: unknown): Promise<Response> {
-    const recorded: RecordedRequest = { method, url, body };
-    this.requests.push(recorded);
-    for (const handler of this.handlers) {
-      const result = await handler(recorded);
-      if (result) {
-        return result;
-      }
-    }
-    throw new Error(`FakeClient: no handler for ${method} ${url}`);
-  }
-}
-
-// -----------------------------------------------------------------------------
-// Module under test
-// -----------------------------------------------------------------------------
+import { Account, Keypair, type Horizon } from "@stellar/stellar-sdk";
 
 import {
-  readAccount,
+  buyUsdc,
   ensureAccount,
   ensureTrustline,
-  quoteXlmCost,
-  buyUsdc,
   provisionAccount,
-  setHorizonClient,
-} from '../../scripts/lib/stellar-funding';
+  quoteXlmCost,
+  readAccount,
+  setFundingClient,
+  type FundingClient,
+} from "../../scripts/lib/stellar-funding";
+import { FRIENDBOT_URL, USDC_CODE, USDC_ISSUER } from "../../scripts/lib/stellar-env";
 
-const HORIZON_URL = 'https://horizon-testnet.stellar.org';
-const FRIENDBOT_URL = 'https://friendbot-testnet.stellar.org';
-const USDC_ISSUER = 'GBBDCGKNVCNVCNVCNVCNVCNVCNVCNVCNVCNVCNVCNVCNVCNVCNV';
-const SOURCE_PUBLIC = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAF';
-const DEST_PUBLIC = 'GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB';
+// Exercises the testnet funding helpers against a fake Horizon/Friendbot behind
+// the module's FundingClient seam. No network access is performed.
 
-function jsonResponse(status: number, body: unknown): Response {
-  return { status, body };
+type Balance = { asset_type: string; balance: string; asset_code?: string; asset_issuer?: string };
+
+class FakeHorizon implements FundingClient {
+  accounts = new Map<string, Balance[]>();
+  submitted: unknown[] = [];
+  fetched: string[] = [];
+  friendbotStatus = 200;
+  paths: Array<{ source_amount: string }> = [{ source_amount: "2.0000000" }];
+
+  async loadAccount(publicKey: string): Promise<Horizon.AccountResponse> {
+    const balances = this.accounts.get(publicKey);
+    if (!balances) throw Object.assign(new Error("Not Found"), { response: { status: 404 } });
+    return Object.assign(new Account(publicKey, "100"), { balances }) as unknown as Horizon.AccountResponse;
+  }
+
+  async submitTransaction(transaction: unknown): Promise<{ hash: string }> {
+    this.submitted.push(transaction);
+    return { hash: `hash-${this.submitted.length}` };
+  }
+
+  async fetch(input: string | URL): Promise<Response> {
+    const url = String(input);
+    this.fetched.push(url);
+    if (url.startsWith(FRIENDBOT_URL)) {
+      if (this.friendbotStatus !== 200) return new Response("friendbot down", { status: this.friendbotStatus });
+      const addr = new URL(url).searchParams.get("addr") ?? "";
+      this.accounts.set(addr, [{ asset_type: "native", balance: "10000.0000000" }]);
+      return Response.json({ hash: "friendbot" });
+    }
+    if (url.includes("/paths/strict-receive")) return Response.json({ _embedded: { records: this.paths } });
+    return new Response("unexpected", { status: 500 });
+  }
 }
 
-function accountResponse(overrides: Record<string, unknown> = {}): Response {
-  return jsonResponse(200, {
-    id: SOURCE_PUBLIC,
-    account_id: SOURCE_PUBLIC,
-    sequence: '1234567890',
-    subentry_count: '0',
-    balances: [
-      { balance: '100.0000000', buy_ing_liabilities: '0', selling_liabilities: '0', asset_type: 'native' },
-    ],
-    thresholds: { loe_threshold: 1, med_threshold: 2, high_threshold: 3 },
-    flags: { auth_required: false, auth_revocable: false, auth_immutable: false, clawback_enabled: false },
-    data: {},
-    num_sponsoring: 0,
-    num_sponsored: 0,
-    ...overrides,
-  });
-}
+const usdcLine = (balance: string): Balance => ({
+  asset_type: "credit_alphanum4",
+  asset_code: USDC_CODE,
+  asset_issuer: USDC_ISSUER,
+  balance,
+});
 
-function notFound(): Response {
-  return jsonResponse(404, {
-    type: 'https://developer.stellar.org/horizon/errors/not-found',
-    title: 'Resource Missing',
-    status: 404,
-    detail: 'Resource missing',
-  });
-}
-
-let client: FakeClient;
+let horizon: FakeHorizon;
+const keypair = Keypair.random();
+const publicKey = keypair.publicKey();
 
 beforeEach(() => {
-  client = new FakeClient();
-  setHorizonClient(client);
+  horizon = new FakeHorizon();
+  setFundingClient(horizon);
 });
 
-afterEach(() => {
-  setHorizonClient(undefined);
+afterEach(() => setFundingClient());
+
+describe("readAccount", () => {
+  it("reads XLM and the USDC trustline balance", async () => {
+    horizon.accounts.set(publicKey, [{ asset_type: "native", balance: "12.5" }, usdcLine("3.25")]);
+    assert.deepEqual(await readAccount(publicKey), { exists: true, xlm: 12.5, usdc: 3.25 });
+  });
+
+  it("reports a missing account instead of throwing", async () => {
+    assert.deepEqual(await readAccount(publicKey), { exists: false, xlm: 0, usdc: null });
+  });
+
+  it("ignores a USDC line from a different issuer", async () => {
+    horizon.accounts.set(publicKey, [
+      { asset_type: "native", balance: "1" },
+      { ...usdcLine("9"), asset_issuer: Keypair.random().publicKey() },
+    ]);
+    assert.equal((await readAccount(publicKey)).usdc, null);
+  });
 });
 
-describe('stellar-funding', () => {
-  describe('readAccount', () => {
-    it('returns the account when it exists', async () => {
-      client.on(() => accountResponse());
-
-      const account = await readAccount(SOURCE_PUBLIC);
-
-      assert.ok(account);
-      expect(account?.account_id).toEqual(SOURCE_PUBLIC);
-      expect(client.requests).toHaveLength(1);
-      expect(client.requests[0].method).toEqual('GET');
-      expect(client.requests[0].url).toContain(`/accounts/${SOURCE_PUBLIC}`);
-    });
-
-    it('returns null when the account does not exist', async () => {
-      client.on(() => notFound());
-
-      const account = await readAccount(SOURCE_PUBLIC);
-
-      expect(account).toBeNull();
-    });
+describe("ensureAccount", () => {
+  it("does not call Friendbot for an existing account", async () => {
+    horizon.accounts.set(publicKey, [{ asset_type: "native", balance: "1" }]);
+    assert.equal(await ensureAccount(publicKey), "already-exists");
+    assert.equal(horizon.fetched.length, 0);
   });
 
-  describe('ensureAccount', () => {
-    it('returns the existing account without hitting Friendbot', async () => {
-      client.on(req => {
-        if (req.url.includes('/accounts/')) {
-          return accountResponse();
-        }
-        return jsonResponse(500, { detail: 'unexpected request' });
-      });
-
-      const result = await ensureAccount(SOURCE_PUBLIC, { friendbotUrl: FRIENDBOT_URL });
-
-      expect(result.created).toEqual(false);
-      expect(result.account.account_id).toEqual(SOURCE_PUBLIC);
-      expect(client.requests.some(r => r.url.startsWith(FRIENDBOT_URL))).toEqual(false);
-    });
-
-    it('creates the account via Friendbot when it is missing', async () => {
-      let created = false;
-      client.on(req => {
-        if (req.url.startsWith(FRIENDBOT_URL)) {
-          expect(req.method).toEqual('GET');
-          expect(req.url).toContain(`address=${SOURCE_PUBLIC}`);
-          created = true;
-          return jsonResponse(200, { hash: 'friendbot-hash' });
-        }
-        if (req.url.includes(`/accounts/${SOURCE_PUBLIC}`)) {
-          return created ? accountResponse() : notFound();
-        }
-        return jsonResponse(500, { detail: 'unexpected request' });
-      });
-
-      const result = await ensureAccount(SOURCE_PUBLIC, { friendbotUrl: FRIENDBOT_URL, pollIntervalMs: 1, timeoutMs: 1000 });
-
-      expect(result.created).toEqual(true);
-      expect(result.account.account_id).toEqual(SOURCE_PUBLIC);
-      expect(created).toEqual(true);
-    });
-
-    it('propagates Friendbot failures', async () => {
-      client.on(req => {
-        if (req.url.startsWith(FRIENDBOT_URL)) {
-          return jsonResponse(500, { detail: 'friendbot down' });
-        }
-        return notFound();
-      });
-
-      await expect(
-        ensureAccount(SOURCE_PUBLIC, { friendbotUrl: FRIENDBOT_URL, pollIntervalMs: 1, timeoutMs: 1000 }),
-      ).rejects(/friendbot/i);
-    });
+  it("creates a missing account through Friendbot", async () => {
+    assert.equal(await ensureAccount(publicKey), "created");
+    assert.ok(horizon.fetched[0].startsWith(FRIENDBOT_URL));
+    assert.equal((await readAccount(publicKey)).exists, true);
   });
 
-  describe('ensureTrustline', () => {
-    it('returns existing=true when the trustline is already present', async () => {
-      client.on(() =>
-        accountResponse({
-          balances: [
-            { balance: '100.0000000', asset_type: 'native' },
-            {
-              balance: '0.0000000',
-              asset_type: 'credit-aliphan4_num1',
-              asset_code: 'USDC',
-              asset_issuer: USDC_ISSUER,
-              limit: '1000.0000000',
-            },
-          ],
-        }),
-      );
+  it("propagates Friendbot failures", async () => {
+    horizon.friendbotStatus = 500;
+    await assert.rejects(ensureAccount(publicKey), /friendbot 500/);
+  });
+});
 
-      const result = await ensureTrustline(SOURCE_PUBLIC, { assetCode: 'USDC', issuer: USDB_ISSUER });
-
-      expect(result.existing).toEqual(true);
-      expect(client.requests.some(r => r.method === 'POST')).toEqual(false);
-    });
-
-    it('submits a change-trust transaction when the trustline is missing', async () => {
-      const submitted: unknown[] = [];
-      client.on(req => {
-        if (req.method === 'GET' && req.url.includes('/accounts/')) {
-          return accountResponse();
-        }
-        if (req.method === 'GET' && req.url.includes('/fee')) {
-          return jsonResponse(200, { last_ledger: 1, min_fee: '100', max_fee: '1000', modes: {} });
-        }
-        if (req.method === 'GET' && req.url.includes('/ledgers/')) {
-          return jsonResponse(200, { sequence: 1, hash: 'ledger-hash', close_time: new Date().toISOString() });
-        }
-        if (req.method === 'POST' && req.url.includes('/transactions')) {
-          submitted.push(req.body);
-          return jsonResponse(200, { hash: 'tx-hash', ledger: 1, successful: true });
-        }
-        return jsonResponse(500, { detail: 'unexpected request' });
-      });
-
-      const result = await ensureTrustline(SOURCE_PUBLIC, {
-        assetCode: 'USDC',
-        issuer: USDB_ISSUER,
-        signer: async () => 'dummy-signature',
-      });
-
-      expect(result.existing).toEqual(false);
-      expect(submitted).toHaveLength(1);
-    });
+describe("ensureTrustline", () => {
+  it("refuses an account that does not exist", async () => {
+    await assert.rejects(ensureTrustline(keypair), /does not exist/);
   });
 
-  describe('quoteXlmCost', () => {
-    it('parses the destination amount from a path-payment quote', async () => {
-      client.on(req => {
-        if (req.url.includes('/paths/')) {
-          expect(req.url).toContain(`destination_account=${SOURCE_PUBLIC}`);
-          expect(req.url).toContain(`source_asset=type%3Dnative%3Aissuer%3D`);
-          expect(req.url).toContain(`destination_asset=credit_aliphan4num1%3AUSDC%3A${USDC_ISSUER}`);
-          expect(req.url).toContain(`destination_amount=10.0000000`);
-          return jsonResponse(200, {
-            _embedded: {
-              records: [
-                {
-                  path: [],
-                  source_amount: '12.5000000',
-                  destination_amount: '10.0000000',
-                  destination_asset_type: 'credit_aliphan4_num1',
-                  destination_asset_code: 'USDC',
-                  destination_asset_issuer: USDC_ISSUER,
-                },
-              ],
-            },
-          });
-        }
-        return jsonResponse(500, { detail: 'unexpected request' });
-      });
-
-      const quote = await quoteXlmCost({
-        sourceAccount: SOURCE_PUBLIC,
-        destinationAsset: { code: 'USDC', issuer: USDC_ISSUER },
-        destinationAmount: '10.0000000',
-      });
-
-      expect(quote.sourceAmount).toEqual('12.5000000');
-      expect(quote.destinationAmount).toEqual('10.0000000');
-      expect(quote.path).toEqual([]);
-    });
-
-    it('throws when no path is found', async () => {
-      client.on(req => {
-        if (req.url.includes('/paths/')) {
-          return jsonResponse(200, { _embedded: { records: [] } });
-        }
-        return jsonResponse(500, { detail: 'unexpected request' });
-      });
-
-      await expect(
-        quoteXlmCost({
-          sourceAccount: SOURCE_PUBLIC,
-          destinationAsset: { code: 'USDC', issuer: USDB_ISSUER },
-          destinationAmount: '10.0000000',
-        }),
-      ).rejects(/no path/i);
-    });
+  it("is a no-op when the trustline is present", async () => {
+    horizon.accounts.set(publicKey, [{ asset_type: "native", balance: "1" }, usdcLine("0")]);
+    assert.equal(await ensureTrustline(keypair), "already-present");
+    assert.equal(horizon.submitted.length, 0);
   });
 
-  describe('buyUsdc', () => {
-    it('submits a path payment transaction', async () => {
-      const submitted: unknown[] = [];
-      client.on(req => {
-        if (req.method === 'GET' && req.url.includes('/accounts/')) {
-          return accountResponse();
-        }
-        if (req.method === 'GET' && req.url.includes('/paths/')) {
-          return jsonResponse(200, {
-            _embedded: {
-              records: [
-                {
-                  path: [],
-                  source_amount: '12.5000000',
-                  destination_amount: '10.0000000',
-                },
-              ],
-            },
-          });
-        }
-        if (req.method === 'GET' && req.url.includes('/fee')) {
-          return jsonResponse(200, { last_ledger: 1, min_fee: '100', max_fee: '1000', modes: {} });
-        }
-        if (req.method === 'GET' && req.url.includes('/ledgers/')) {
-          return jsonResponse(200, { sequence: 1, hash: 'ledger-hash', close_time: new Date().toISOString() });
-        }
-        if (req.method === 'POST' && req.url.includes('/transactions')) {
-          submitted.push(req.body);
-          return jsonResponse(200, { hash: 'tx-hash', ledger: 1, successful: true });
-        }
-        return jsonResponse(500, { detail: 'unexpected request' });
-      });
+  it("submits one signed changeTrust when missing", async () => {
+    horizon.accounts.set(publicKey, [{ asset_type: "native", balance: "1" }]);
+    assert.equal(await ensureTrustline(keypair), "created");
+    assert.equal(horizon.submitted.length, 1);
+  });
+});
 
-      const result = await buyUsdc({
-        sourceAccount: SOURCE_PUBLIC,
-        destinationAccount: DEST_PUBLIC,
-        amount: '10.0000000',
-        issuer: USDB_ISSUER,
-        signer: async () => 'dummy-signature',
-      });
-
-      expect(result.submitted).toEqual(true);
-      expect(submitted).toHaveLength(1);
-    });
+describe("quoteXlmCost and buyUsdc", () => {
+  it("returns the best path's source amount", async () => {
+    assert.equal(await quoteXlmCost("1.0000000"), "2.0000000");
+    assert.match(horizon.fetched[0], /destination_asset_issuer=/);
   });
 
-  describe('provisionAccount', () => {
-    it('runs the full flow for a new account', async () => {
-      let created = false;
-      client.on(req => {
-        if (req.url.startsWith(FRIENDBOT_URL)) {
-          created = true;
-          return jsonResponse(200, { hash: 'friendbot-hash' });
-        }
-        if (req.method === 'GET' && req.url.includes('/accounts/')) {
-          return created ? accountResponse() : notFound();
-        }
-        if (req.method === 'GET' && req.url.includes('/fee')) {
-          return jsonResponse(200, { last_ledger: 1, min_fee: '100', max_fee: '1000', modes: {} });
-        }
-        if (req.method === 'GET' && req.url.includes('/ledgers/')) {
-          return jsonResponse(200, { sequence: 1, hash: 'ledger-hash', close_time: new Date().toISOString() });
-        }
-        if (req.method === 'POST' && req.url.includes('/transactions')) {
-          return jsonResponse(200, { hash: 'tx-hash', ledger: 1, successful: true });
-        }
-        return jsonResponse(500, { detail: 'unexpected request' });
-      });
+  it("fails when the SDEX has no path", async () => {
+    horizon.paths = [];
+    await assert.rejects(quoteXlmCost("1.0000000"), /no XLM→USDC path/);
+  });
 
-      const result = await provisionAccount({
-        publicKey: SOURCE_PUBLIC,
-        friendbotUrl: FRIENDBOT_URL,
-        trustlines: [{ code: 'USDC', issuer: USDB_ISSUER }],
-        signer: async () => 'dummy-signature',
-        pollIntervalMs: 1,
-        timeoutMs: 1000,
-      });
+  it("submits a path payment and reports the quoted spend", async () => {
+    horizon.accounts.set(publicKey, [{ asset_type: "native", balance: "100" }, usdcLine("0")]);
+    assert.deepEqual(await buyUsdc(keypair, "1.0000000"), { hash: "hash-1", spentXlm: "2.0000000" });
+  });
+});
 
-      expect(result.accountCreated).toEqual(true);
-      expect(result.trustlines).toHaveLength(1);
-      expect(result.trustlines[0].existing).toEqual(false);
-    });
+describe("provisionAccount", () => {
+  it("creates, trusts and tops up a fresh account", async () => {
+    const result = await provisionAccount({ label: "t", keypair, targetUsdc: 5, log: () => {} });
+    assert.deepEqual(result, { funded: true, trustlineAdded: true, boughtUsdc: 5 });
+    assert.equal(horizon.submitted.length, 2);
+  });
 
-    it('reports partial failure when a trustline submission fails', async () => {
-      client.on(req => {
-        if (req.method === 'GET' && req.url.includes('/accounts/')) {
-          return accountResponse();
-        }
-        if (req.method === 'GET' && req.url.includes('/fee')) {
-          return jsonResponse(200, { last_ledger: 1, min_fee: '100', max_fee: '1000', modes: {} });
-        }
-        if (req.method === 'GET' && req.url.includes('/ledgers/')) {
-          return jsonResponse(200, { sequence: 1, hash: 'ledger-hash', close_time: new Date().toISOString() });
-        }
-        if (req.method === 'POST' && req.url.includes('/transactions')) {
-          return jsonResponse(200, {
-            hash: 'tw-hash',
-            ledger: 1,
-            successful: false,
-            extra_result_xdr_result: '',
-            result_xdr_result: '',
-            result_codes: ['tx_insufficient_balance'],
-          });
-        }
-        return jsonResponse(500, { detail: 'unexpected request' });
-      });
-
-      const result = await provisionAccount({
-        publicKey: SOURCE_PUBLIC,
-        friendbotUrl: FRIENDBOT_URL,
-        trustlines: [{ code: 'USDC', issuer: USDB_ISSUER }],
-        signer: async () => 'dummy-signature',
-        pollIntervalMs: 1,
-        timeoutMs: 1000,
-      });
-
-      expect(result.accountCreated).toEqual(false);
-      expect(result.trustlines).toHaveLength(1);
-      expect(result.trustlines[0].error).toBeTruthy();
-    });
+  it("leaves an account above the top-up threshold alone", async () => {
+    horizon.accounts.set(publicKey, [{ asset_type: "native", balance: "100" }, usdcLine("4")]);
+    const result = await provisionAccount({ label: "t", keypair, targetUsdc: 5, log: () => {} });
+    assert.deepEqual(result, { funded: false, trustlineAdded: false, boughtUsdc: 0 });
+    assert.equal(horizon.submitted.length, 0);
   });
 });

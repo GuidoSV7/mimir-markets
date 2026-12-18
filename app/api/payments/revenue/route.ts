@@ -38,10 +38,10 @@ export async function GET(req: Request): Promise<Response> {
     route: "/api/payments/revenue",
     ip: clientIp(req),
   });
-  if (auth) {
+  if (!auth.allowed && auth.error) {
     // Over-limit callers get the tier's 429 (including its rate-limit
     // headers) straight from the policy layer.
-    return auth;
+    return Response.json(auth.error.body, { status: auth.error.status, headers: auth.error.headers });
   }
 
   const summary = await getRevenueSummary(limit, offset);

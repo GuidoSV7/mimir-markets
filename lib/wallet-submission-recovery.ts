@@ -18,7 +18,10 @@
  *    the user to resubmit).
  */
 
-import { waitForTransaction, type WaitForTransactionOptions } from "./stellar";
+import { waitForTransaction } from "./stellar";
+
+// The PR was written against a stellar.ts that exported this options type.
+type WaitForTransactionOptions = NonNullable<Parameters<typeof waitForTransaction>[1]>;
 
 export const DEFAULT_MAX_RECONCILIATION_ATTEMPTS = 3;
 export const MIN_RECONCILIATION_ATTEMPTS = 1;

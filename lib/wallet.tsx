@@ -72,6 +72,33 @@ export {
   type WalletSigningMethod,
 };
 import { walletRowLabel } from "./wallet-aria";
+import { ObsoleteSigningIntentError, isObsoleteSigningIntentError } from "./wallet-signing-intent";
+
+export { ObsoleteSigningIntentError, isObsoleteSigningIntentError };
+import {
+  getBrowserWalletSigningCoordinator,
+  registerUncoordinatedSignTransaction,
+  type WalletSigningAccountState,
+  type WalletSigningOperationKind,
+  type WalletSigningOperationRecord,
+} from "./wallet-signing-coordinator";
+
+export type WalletSigningOperationMessageKey =
+  | "signingOperationSignTransaction"
+  | "signingOperationSignAuthEntry"
+  | "signingOperationSignMessage"
+  | "signingOperationEnableTrustline";
+
+export const WALLET_SIGNING_OPERATION_MESSAGE_KEYS: Record<
+  WalletSigningOperationKind,
+  WalletSigningOperationMessageKey
+> = {
+  sign_transaction: "signingOperationSignTransaction",
+  sign_auth_entry: "signingOperationSignAuthEntry",
+  sign_message: "signingOperationSignMessage",
+  enable_trustline: "signingOperationEnableTrustline",
+};
+
 import {
   canResubmitPayment,
   createUncertainSubmission,
@@ -185,165 +212,56 @@ async function loadKit(): Promise<Kit> {
 
 // ── Errors ────────────────────────────────────────────────────────────────────
 
-export type WalletErrorCode = "rejected" | "unavailable" | "error";
+export {
+  WalletError,
+  isRejection,
+  isTransportUnavailable,
+  sanitizeWalletMessage,
+  toWalletError,
+  type WalletErrorCode,
+} from "./wallet-errors";
+import {
+  WalletError,
+  isRejection,
+  isTransportUnavailable,
+  sanitizeWalletMessage,
+  toWalletError,
+  type WalletErrorCode,
+} from "./wallet-errors";
+
+// ── Session Revision Helpers ────────────────────────────────────────────────
 
 /**
- * Structured wallet error preserving classification code, original cause,
- * and user-actionable diagnostics.
+ * Exact case-sensitive account identity check.
+ * Stellar strkeys are case-sensitive base32 strings; identity comparisons
+ * must never lowercase or normalize character case.
  */
-export class WalletError extends Error {
-  readonly code: WalletErrorCode;
-  readonly cause?: unknown;
-
-  constructor(message: string, code: WalletErrorCode, cause?: unknown) {
-    super(message);
-    this.name = "WalletError";
-    this.code = code;
-    this.cause = cause;
+export function isSameAccountIdentity(
+  a: string | null | undefined,
+  b: string | null | undefined,
+): boolean {
+  if (a === null || a === undefined || b === null || b === undefined) {
+    return a === b;
   }
+  return a === b;
 }
 
 /**
- * Returns true if the message or error corresponds to a user cancellation or rejection.
+ * Returns true if an account, network, or connector transition should
+ * increment the nonsecret session revision.
  */
-export function isRejection(messageOrError: unknown): boolean {
-  if (!messageOrError) return false;
-  if (typeof messageOrError === "object" && messageOrError !== null && "code" in messageOrError) {
-    if ((messageOrError as { code?: unknown }).code === "rejected") return true;
-  }
-  const message =
-    messageOrError instanceof Error
-      ? messageOrError.message
-      : typeof messageOrError === "object" && messageOrError !== null && "message" in messageOrError
-        ? String((messageOrError as { message?: unknown }).message ?? "")
-        : String(messageOrError);
-  return /reject|denied|cancel|closed the modal|user declined|declined/i.test(message);
-}
-
-/**
- * Returns true if the message or error indicates that the wallet transport
- * or extension is unavailable, not installed, disconnected, or unreachable.
- */
-export function isTransportUnavailable(messageOrError: unknown): boolean {
-  if (!messageOrError) return false;
-  if (typeof messageOrError === "object" && messageOrError !== null && "code" in messageOrError) {
-    if ((messageOrError as { code?: unknown }).code === "unavailable") return true;
-  }
-  const message =
-    messageOrError instanceof Error
-      ? messageOrError.message
-      : typeof messageOrError === "object" && messageOrError !== null && "message" in messageOrError
-        ? String((messageOrError as { message?: unknown }).message ?? "")
-        : String(messageOrError);
-
-  if (isRejection(message)) return false;
-
-  return /not installed|not available|unavailable|wallet not found|extension not found|module not found|no provider|cannot connect to wallet|transport.*(?:error|closed|unavailable|disconnected|failed)|device.*disconnected|hardware.*disconnected|unreachable|not connected|failed to connect/i.test(
-    message,
+export function shouldIncrementSessionRevision(
+  current: { address: string | null; walletId: string | null; network: string | null },
+  next: { address: string | null; walletId: string | null; network: string | null },
+): boolean {
+  return (
+    !isSameAccountIdentity(current.address, next.address) ||
+    current.walletId !== next.walletId ||
+    (current.network !== null && next.network !== null && current.network !== next.network)
   );
-}
-
-/**
- * Redact Stellar secret seeds (S… 56 base32 chars) and sensitive key patterns
- * from diagnostic/error strings to avoid leaking credentials.
- */
-export function sanitizeWalletMessage(message: string): string {
-  if (!message) return "";
-  return message
-    .replace(/(api[_-]?key|authorization|bearer|private[_-]?key)\s*[:=]\s*[^\s,;]+/gi, "$1=[redacted]")
-    .replace(/(^|[^A-Z0-9])S[A-Z2-7]{55}(?![A-Z0-9])/g, "$1[redacted-seed]");
-}
-
-/**
- * The kit rejects with plain `{ code, message }` objects, not `Error`s, so a
- * `catch (e) { e.message }` at a call site reads `undefined`. Everything crossing
- * out of this module becomes a real `WalletError` with a message worth showing
- * and an explicit error code.
- */
-export function toWalletError(cause: unknown, action: string): WalletError {
-  if (cause instanceof WalletError) return cause;
-
-  let message = "";
-  let kitCode: number | undefined;
-
-  if (cause instanceof Error) {
-    message = cause.message;
-  } else if (cause && typeof cause === "object") {
-    const kitError = cause as {
-      code?: number;
-      message?: string;
-      ext?: unknown;
-      payload?: unknown;
-      data?: unknown;
-    };
-    kitCode = kitError.code;
-    if (typeof kitError.message === "string" && kitError.message) {
-      message = kitError.message;
-    }
-  } else if (typeof cause === "string") {
-    message = cause;
-  }
-
-  if (!message) {
-    message = `Could not ${action}.`;
-  }
-
-  let code: WalletErrorCode = "error";
-  if (isRejection(message) || kitCode === 4001) {
-    code = "rejected";
-  } else if (isTransportUnavailable(message) || kitCode === -32000 || kitCode === -32001) {
-    code = "unavailable";
-  }
-
-  return new WalletError(message, code, cause);
 }
 
 // ── Intent Generation and Obsolete Result Guarding ───────────────────────────
-
-/**
- * Thrown when an asynchronous wallet signing result arrives after the active
- * signing intent has been superseded or the active wallet account has changed.
- */
-export class ObsoleteSigningIntentError extends Error {
-  readonly generation: number;
-  readonly activeGeneration: number;
-  readonly expectedAddress: string;
-  readonly currentAddress: string | null;
-
-  constructor(details: {
-    generation: number;
-    activeGeneration: number;
-    expectedAddress: string;
-    currentAddress: string | null;
-    message?: string;
-  }) {
-    super(
-      details.message ??
-        `Wallet signing result ignored: signing intent generation ${details.generation} is obsolete (active generation is ${details.activeGeneration}${
-          details.expectedAddress !== details.currentAddress
-            ? `, account switched from ${details.expectedAddress} to ${details.currentAddress ?? "disconnected"}`
-            : ""
-        }).`,
-    );
-    this.name = "ObsoleteSigningIntentError";
-    this.generation = details.generation;
-    this.activeGeneration = details.activeGeneration;
-    this.expectedAddress = details.expectedAddress;
-    this.currentAddress = details.currentAddress;
-  }
-}
-
-/** Check if an unknown error represents an obsolete signing intent. */
-export function isObsoleteSigningIntentError(
-  error: unknown,
-): error is ObsoleteSigningIntentError {
-  return (
-    error instanceof ObsoleteSigningIntentError ||
-    (error instanceof Error &&
-      (error.name === "ObsoleteSigningIntentError" ||
-        /obsolete.*intent|stale.*intent|intent.*obsolete/i.test(error.message)))
-  );
-}
 
 export interface SigningIntent {
   generation: number;
@@ -476,6 +394,41 @@ export interface WalletContextValue {
   transactionState: TransactionState | null;
 
   /**
+   * Monotonic nonsecret session revision counter.
+   * Increments whenever the connected account identity, network, or connector changes,
+   * allowing dependent balance and read hooks to invalidate their caches without
+   * leaking credentials or triggering on unrelated transaction signing intents.
+   */
+  sessionRevision: number;
+
+  /**
+   * Active uncertain-submission recovery state when a signed transaction was
+   * submitted but its on-chain outcome is unknown. Exposes the transaction
+   * hash and `canResubmit: false` so UI never prompts users to resubmit a
+   * possibly successful payment.
+   */
+  uncertainSubmission: UncertainSubmissionState | null;
+
+  /**
+   * Record an uncertain transaction submission by hash, entering the
+   * `"uncertain-submission"` lifecycle state and blocking resubmission.
+   */
+  recordUncertainSubmission: (
+    params: CreateUncertainSubmissionParams,
+  ) => UncertainSubmissionState;
+
+  /**
+   * Run one bounded reconciliation check for the active uncertain submission.
+   * Returns `null` when no uncertain submission is active.
+   */
+  reconcileUncertainSubmission: (
+    options?: ReconcileUncertainSubmissionOptions,
+  ) => Promise<UncertainSubmissionState | null>;
+
+  /** Clear the active uncertain-submission recovery state. */
+  clearUncertainSubmission: () => void;
+
+  /**
    * Monotonic generation counter for the active signing intent and account session.
    * Increments on account switch, disconnect, or when a new signing intent begins,
    * binding responses to the active intent generation and preventing stale wallet results.
@@ -584,6 +537,11 @@ const NO_WALLET = "Connect a Stellar wallet first.";
 
 const Ctx = createContext<WalletContextValue>({
   transactionState: null,
+  sessionRevision: 0,
+  uncertainSubmission: null,
+  recordUncertainSubmission: (params) => createUncertainSubmission(params),
+  reconcileUncertainSubmission: async () => null,
+  clearUncertainSubmission: () => {},
   intentGeneration: 0,
   address: null,
   isConnected: false,
@@ -642,6 +600,7 @@ export type TransactionState =
   | "stale"
   | "disconnected"
   | "dependency-failure"
+  | "uncertain-submission"
   | "rejected"
   | "transport-unavailable";
 
@@ -904,6 +863,12 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
   // Exposed through the context for lifecycle feedback UI. Driven by active
   // signing intents, account switches, and disconnect transitions.
   const [transactionState, setTransactionState] = useState<TransactionState | null>(null);
+  const [sessionRevision, setSessionRevision] = useState(0);
+  const sessionRevisionRef = useRef(0);
+  const [uncertainSubmission, setUncertainSubmission] =
+    useState<UncertainSubmissionState | null>(null);
+  const uncertainSubmissionRef = useRef<UncertainSubmissionState | null>(null);
+  uncertainSubmissionRef.current = uncertainSubmission;
   const [intentGeneration, setIntentGeneration] = useState(0);
   const intentGenerationRef = useRef(0);
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -919,6 +884,25 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
   addressRef.current = address;
   const walletIdRef = useRef<string | null>(null);
   walletIdRef.current = walletId;
+  const networkRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!address) {
+      setSigningState(null);
+      return;
+    }
+
+    const coordinator = getBrowserWalletSigningCoordinator();
+    const sync = () => {
+      setSigningState(coordinator.getAccountState(address));
+    };
+
+    sync();
+    return coordinator.subscribe(() => {
+      sync();
+    });
+  }, [address]);
+
   const walletNameRef = useRef<string | null>(null);
   walletNameRef.current = walletName;
 
@@ -964,9 +948,25 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
 
         if (cancelled || !restored) return;
 
+        const prevAddress = addressRef.current;
+        const prevWalletId = walletIdRef.current;
+        const newWalletId = kit.selectedModule.productId;
+
         addressRef.current = restored;
         intentGenerationRef.current += 1;
         setIntentGeneration(intentGenerationRef.current);
+        walletIdRef.current = newWalletId;
+
+        if (
+          shouldIncrementSessionRevision(
+            { address: prevAddress, walletId: prevWalletId, network: networkRef.current },
+            { address: restored, walletId: newWalletId, network: networkRef.current },
+          )
+        ) {
+          sessionRevisionRef.current += 1;
+          setSessionRevision(sessionRevisionRef.current);
+        }
+
         setAddress(restored);
         setWalletId(newWalletId);
         setWalletName(kit.selectedModule.productName);
@@ -1136,6 +1136,7 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
         if (isObsoleteSigningIntentError(cause)) {
           throw cause;
         }
+        setTransactionState(null);
 
         const err = toWalletError(cause, "sign this transaction");
 
@@ -1143,7 +1144,7 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
           throw new WalletError(
             `${err.message} — check that your wallet is set to Stellar ${STELLAR_NETWORK}.`,
             err.code,
-            cause,
+            cause instanceof Error ? cause : undefined,
           );
         }
 
@@ -1179,7 +1180,6 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
 
   const signAuthEntry = useCallback<SignAuthEntry>(
     async (authEntry, opts) => {
-      // An auth-entry signature must never proceed after the wallet has
       const capability = checkWalletSigningCapability(
         walletIdRef.current,
         "signAuthEntry",
@@ -1188,12 +1188,17 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
       if (!capability.supported) {
         throw new Error(capability.reason);
       }
+      // An auth-entry signature must never proceed after the wallet has
       // disconnected or the provider state has been cleared.
       const activeAddress = addressRef.current;
       if (!activeAddress) {
         throw new Error(NO_WALLET);
       }
 
+      const myGeneration = ++intentGenerationRef.current;
+      setIntentGeneration(myGeneration);
+      const startingAddress = activeAddress;
+      setTransactionState("loading");
       const signerAddress = opts?.address ?? activeAddress;
       const coordinator = getBrowserWalletSigningCoordinator();
 
@@ -1209,11 +1214,30 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
               ...(signerAddress ? { address: signerAddress } : {}),
             });
 
+            if (
+              myGeneration !== intentGenerationRef.current ||
+              !addressRef.current ||
+              addressRef.current !== startingAddress
+            ) {
+              setTransactionState(addressRef.current ? "stale" : "disconnected");
+              throw new ObsoleteSigningIntentError({
+                generation: myGeneration,
+                activeGeneration: intentGenerationRef.current,
+                expectedAddress: startingAddress,
+                currentAddress: addressRef.current,
+              });
+            }
+
+            setTransactionState(null);
             return {
               signedAuthEntry: signed.signedAuthEntry,
               signerAddress: signed.signerAddress,
             };
           } catch (cause) {
+            if (isObsoleteSigningIntentError(cause)) {
+              throw cause;
+            }
+            setTransactionState(null);
             throw toWalletError(cause, "sign this authorization");
           }
         },
@@ -1223,7 +1247,6 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
   );
 
   const signMessage = useCallback(async (message: string) => {
-    // Off-chain signatures are still wallet actions and must not use a stale
     const capability = checkWalletSigningCapability(
       walletIdRef.current,
       "signMessage",
@@ -1232,11 +1255,16 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
     if (!capability.supported) {
       throw new Error(capability.reason);
     }
+    // Off-chain signatures are still wallet actions and must not use a stale
     // address after disconnect.
     const activeAddress = addressRef.current;
     if (!activeAddress) {
       throw new Error(NO_WALLET);
     }
+
+    const myGeneration = ++intentGenerationRef.current;
+    setIntentGeneration(myGeneration);
+    const startingAddress = activeAddress;
 
     const coordinator = getBrowserWalletSigningCoordinator();
 
@@ -1251,12 +1279,28 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
             address: activeAddress,
           });
 
+          if (
+            myGeneration !== intentGenerationRef.current ||
+            !addressRef.current ||
+            addressRef.current !== startingAddress
+          ) {
+            throw new ObsoleteSigningIntentError({
+              generation: myGeneration,
+              activeGeneration: intentGenerationRef.current,
+              expectedAddress: startingAddress,
+              currentAddress: addressRef.current,
+            });
+          }
+
           if (!signed.signedMessage) {
             throw new Error("The wallet returned no signature.");
           }
 
           return signed.signedMessage;
         } catch (cause) {
+          if (isObsoleteSigningIntentError(cause)) {
+            throw cause;
+          }
           throw toWalletError(cause, "sign this message");
         }
       },
@@ -1352,13 +1396,27 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
         // should be asked, because this is the click that asked for it.
         const { address: connected } = await kit.fetchAddress();
 
-        // Update the address ref immediately and bump the intent generation
-        // so any in-flight signatures belonging to a previous account session
-        // are recognized as obsolete and rejected.
+        const prevAddress = addressRef.current;
+        const prevWalletId = walletIdRef.current;
+        const newWalletId = kit.selectedModule.productId;
+
+        // Bump the intent generation so in-flight signatures from the previous
+        // account session are recognized as obsolete and rejected.
         addressRef.current = connected;
         intentGenerationRef.current += 1;
         setIntentGeneration(intentGenerationRef.current);
         setTransactionState(null);
+        walletIdRef.current = newWalletId;
+
+        if (
+          shouldIncrementSessionRevision(
+            { address: prevAddress, walletId: prevWalletId, network: networkRef.current },
+            { address: connected, walletId: newWalletId, network: networkRef.current },
+          )
+        ) {
+          sessionRevisionRef.current += 1;
+          setSessionRevision(sessionRevisionRef.current);
+        }
 
         setAddress(connected);
         setWalletId(newWalletId);
@@ -1392,6 +1450,16 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
     // wallet address from being used during the disconnect transition.
     addressRef.current = null;
     walletIdRef.current = null;
+    networkRef.current = null;
+
+    if (prevAddress !== null || prevWalletId !== null) {
+      sessionRevisionRef.current += 1;
+      setSessionRevision(sessionRevisionRef.current);
+    }
+    intentGenerationRef.current += 1;
+    setIntentGeneration(intentGenerationRef.current);
+    setTransactionState("disconnected");
+
     walletNameRef.current = null;
 
     setAddress(null);
@@ -1442,7 +1510,7 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
       }
       clearPendingTrustline();
       setPendingTrustlineIntent(null);
-      throw new Error(confirmed.reason);
+      throw new Error(confirmed.status === "failed" ? confirmed.reason : "Trustline confirmation did not complete.");
     },
     [address, signer],
   );
@@ -1456,6 +1524,51 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
       })),
     [options, recentId, connectWallet],
   );
+
+  const recordUncertainSubmission = useCallback(
+    (params: CreateUncertainSubmissionParams) => {
+      const next = createUncertainSubmission(params);
+      uncertainSubmissionRef.current = next;
+      setUncertainSubmission(next);
+      setTransactionState("uncertain-submission");
+      return next;
+    },
+    [],
+  );
+
+  const reconcileUncertainSubmission = useCallback(
+    async (options?: ReconcileUncertainSubmissionOptions) => {
+      const current = uncertainSubmissionRef.current;
+      if (!current) return null;
+
+      if (current.status === "uncertain" && current.attempts < current.maxAttempts) {
+        const reconciling: UncertainSubmissionState = {
+          ...current,
+          status: "reconciling",
+          canResubmit: false,
+        };
+        uncertainSubmissionRef.current = reconciling;
+        setUncertainSubmission(reconciling);
+      }
+
+      const updated = await reconcileUncertainSubmissionState(current, options);
+      uncertainSubmissionRef.current = updated;
+      setUncertainSubmission(updated);
+      setTransactionState(
+        updated.status === "uncertain" || updated.status === "reconciling"
+          ? "uncertain-submission"
+          : null,
+      );
+      return updated;
+    },
+    [],
+  );
+
+  const clearUncertainSubmission = useCallback(() => {
+    uncertainSubmissionRef.current = null;
+    setUncertainSubmission(null);
+    setTransactionState((prev) => (prev === "uncertain-submission" ? null : prev));
+  }, []);
 
   const capabilities = useMemo(
     () => getWalletCapabilityReport(walletId, walletName),
@@ -1491,6 +1604,11 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
       checkTransactionCapability,
       networkWarning,
       transactionState,
+      sessionRevision,
+      uncertainSubmission,
+      recordUncertainSubmission,
+      reconcileUncertainSubmission,
+      clearUncertainSubmission,
       intentGeneration,
       wallets,
       pendingTrustlineIntent,
@@ -1513,10 +1631,16 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
       signMessage,
       signer,
       walletName,
+      walletId,
       capabilities,
       checkTransactionCapability,
       networkWarning,
       transactionState,
+      sessionRevision,
+      uncertainSubmission,
+      recordUncertainSubmission,
+      reconcileUncertainSubmission,
+      clearUncertainSubmission,
       intentGeneration,
       wallets,
       pendingTrustlineIntent,

@@ -240,6 +240,7 @@ export async function fetchLaunchEvents(
   }
 
   const url = "https://ll.thespacedevs.com/2.2.0/launch/upcoming/?limit=8&mode=list";
+  const capturedAtMs = Date.now();
   const result = await getJson<{
     results?: Array<{ id?: string; name?: string; net?: string; launch_service_provider?: { name?: string } }>;
   }>(url);
@@ -249,7 +250,7 @@ export async function fetchLaunchEvents(
     return { text: "Spaceflight: source unavailable this run.", events: [] };
   }
 
-  const now = Date.now();
+  const now = capturedAtMs;
   const week = now + 7 * 86_400_000;
   const events: LaunchEvent[] = [];
   const seenIds = new Set<string>();

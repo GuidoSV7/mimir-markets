@@ -45,6 +45,7 @@ The settlement pipeline spans the following modules:
 | **Confidence Tiers** | `lib/oracle/confidence-tiers.ts` | Pure confidence tier thresholds (HIGH ≥ 80, MEDIUM 60–79 with `[CONTESTED]`, LOW < 60 refund) and non-API confidence capping at 75. |
 | **Unresolvable Policy** | `lib/oracle/unresolvable-policy.ts` | Explicit outcome determination (`firm`, `contested`, `draw`, `refund` with typed reasons). |
 | **Settlement Retry** | `lib/settlement-retry.ts` | Pure error classification (`malformed`, `stale`, `duplicate`, `cancelled`, `paused`, `dependency-failure`) and exponential backoff retry. |
+| **Oracle Retry Budget** | `agents/oracle/retry-budget.ts` | Per-claim bounded retry budget for evidence acquisition, isolated from transaction reconciliation retries. |
 | **Policy Comparison** | `lib/oracle/policy-comparison.ts` | Pure replay of one captured-evidence fixture under two oracle policies; emits deterministic differences only. |
 | **Policy Compare CLI** | `scripts/oracle-policy-compare.ts` | Credential-free `npm run oracle:compare` wrapper over the comparison module. |
 | **Soroban Contract** | `contracts-soroban/mimir-market` | On-chain state transition to `resolved`, winner recording, and escrowing challenger payouts for pull-based redemption. |
@@ -171,6 +172,7 @@ The worker loop in `agents/oracle/index.ts:830` polls every `ORACLE_POLL_INTERVA
 - **Pre-Settlement Pause Check:** If `isPaused("oracle_settlement")` (`MIMIR_PAUSE_ORACLE_SETTLEMENT=1` or `MIMIR_PAUSE_ALL=1`), the loop clears the `expiredActive` queue immediately. No LLM queries, evidence purchases, or transactions occur.
 - **Deadline Sorting:** `expiredActive` claims are sorted in ascending order of deadline (`a.deadline - b.deadline`) so older expired claims settle first.
 - **Inter-Settlement Delay:** After resolving a claim, the loop waits `ORACLE_SETTLEMENT_DELAY_MS` (default `900000` ms / 15 minutes) before proceeding to the next claim to avoid transaction congestion.
+- **Per-Claim Retry Budget:** Evidence acquisition and evaluation for one claim are retried at most `ORACLE_CLAIM_MAX_ATTEMPTS` times across polls (default `3`), spaced by `ORACLE_CLAIM_RETRY_BACKOFF_MS` (default `0`). Once exhausted the claim is parked so it cannot monopolize a cycle. Settlement transaction reconciliation has its own budget.
 - **Per-Claim Retry Budget:** Before processing each claim, the loop consults the per-claim retry budget (`agents/oracle/retry-budget.ts`). A claim whose evidence-acquisition budget is exhausted is skipped for the remainder of the cycle so a single failing claim cannot monopolize the worker. The budget is reset when the claim is observed resolved, cancelled, or when the worker restarts.
 
 ### 2. Pre-Settlement Lifecycle Guards
@@ -196,8 +198,17 @@ Sports markets close betting at match kickoff, meaning the claim deadline is in 
 - **Grace Window Calculation:**
   $$\text{Grace Period} = \max(1, \text{SPORTS\_SETTLE\_GRACE\_HOURS} \times 3600)$$
   Defaults to 12 hours (`SPORTS_SETTLE_GRACE_HOURS`).
+- **Policy Version & Identity:**
+  - Policy identity: `SPORTS_FINALITY_POLICY_ID` (`"sports-finality"`).
+  - Version binding: Each decision binds the policy version to the reviewed evidence timestamp (`evidence.fetchedAt`), formatted as `sports-finality:v1@<timestamp>` (or `sports-finality:v1:g<hours>h@<timestamp>` when customized).
+  - Policy identity remains visible and stable across configuration changes.
+- **Finality Check & Decision Recording:**
+  - The oracle evaluates finality heuristics via `evaluateSportsFinality(claim, evidence.text, now, { evidenceTimestamp })` (or `isSportsEventFinal`):
+    - Records the applied sports finality policy version with each decision.
+    - Emits a typed `SportsFinalityDecision` recording `policyVersion`, `policyId`, `evidenceTimestamp`, `final`, `reason`, and `graceSecs`.
+    - If the match is not definitively finished (`final: false`), settlement is deferred to a future poll.
+    - If $\text{now} > \text{deadline} + \text{grace}$, the grace window has expired (`reason: "grace_window_expired"`). The oracle proceeds with settlement to prevent permanently locked funds during extended data outages.
 - **Finality Check:** While $\text{now} \le \text{deadline} + \text{grace}$, the oracle queries the LLM via `isSportsEventFinal(claim, evidence.text)`:
-  - If the match is not definitively finished (`final: false`), settlement is deferred to a future poll.
   - If $\text{now} > \text{deadline} + \text{grace}$, the grace window has expired. The oracle proceeds with settlement to prevent permanently locked funds during extended data outages.
   - `isSportsEventFinal(claim, evidence, now, graceSecs?)` accepts an explicit grace window in seconds. The worker omits it and uses `SPORTS_SETTLE_GRACE_SECS`; the dry-run comparison passes each policy's window explicitly so the environment cannot change its output. The boundary remains strict: exactly at `deadline + grace` still defers.
 
@@ -370,6 +381,7 @@ Every environment variable read directly or indirectly by `agents/oracle/index.t
 | `ORACLE_SETTLEMENT_TX_MAX_ATTEMPTS` | `3` | Maximum transaction submission attempts for dependency/RPC failures (clamped between 1 and 5). |
 | `ORACLE_SETTLEMENT_TX_RETRY_BASE_MS` | `1000` | Initial base backoff delay in milliseconds for settlement retry attempts. |
 | `ORACLE_SETTLEMENT_TX_RETRY_MAX_MS` | `15000` | Maximum backoff delay in milliseconds for settlement retry attempts. |
+| `ORACLE_EVIDENCE_MAX_ATTEMPTS` | `3` | Maximum evidence acquisition attempts per unresolved claim before the per-claim retry budget is exhausted for the cycle (clamped between 1 and 10). Independent of transaction retry knobs. |
 
 ---
 

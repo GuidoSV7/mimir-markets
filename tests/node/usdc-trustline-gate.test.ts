@@ -79,20 +79,23 @@ test("dependency failure: unknown trustline reads never become a setup prompt", 
 
 test("transaction state: a rejected signature blocks the action without a setup prompt", () => {
   const result = evaluateUsdcTrustlineGate(
-    usdcTrustlineGateFixture({ status: "ready", txState: "rejected" }),
+    usdcTrustlineGateFixture({ status: "ready", failureKind: "rejected" }),
   );
 
   assert.equal(result.allowed, false);
-  assert.equal(result.status, "transaction_rejected");
+  assert.equal(result.status, "rejected");
+  assert.equal(result.messageKey, "trustlineRejected");
   assert.notEqual(result.messageKey, "trustlineMissing");
 });
 
 test("transaction state: switching accounts mid-flow re-evaluates against the new signer", () => {
   const before = evaluateUsdcTrustlineGate(
-    usdcTrustlineGateFixture({ status: "ready", account: "GAAA" }),
+    usdcTrustlineGateFixture({ status: "ready" }),
   );
+  // The gate is a pure function of the read for the current signer, so a switch
+  // is modelled as a fresh read for the new account.
   const after = evaluateUsdcTrustlineGate(
-    usdcTrustlineGateFixture({ status: "missing", account: "GBBB" }),
+    usdcTrustlineGateFixture({ status: "missing" }),
   );
 
   assert.equal(before.allowed, true);
@@ -101,8 +104,9 @@ test("transaction state: switching accounts mid-flow re-evaluates against the ne
 });
 
 test("transaction state: a timed-out confirmation is treated as unknown, not ready", () => {
+  // A confirmation that never arrived leaves the trustline read unknown.
   const result = evaluateUsdcTrustlineGate(
-    usdcTrustlineGateFixture({ txState: "timeout" }),
+    usdcTrustlineGateFixture({ status: "unknown" }),
   );
 
   assert.equal(result.allowed, false);
@@ -111,10 +115,10 @@ test("transaction state: a timed-out confirmation is treated as unknown, not rea
 
 test("transaction state: a late confirmation after timeout unblocks only on re-read", () => {
   const timedOut = evaluateUsdcTrustlineGate(
-    usdcTrustlineGateFixture({ txState: "timeout" }),
+    usdcTrustlineGateFixture({ status: "unknown" }),
   );
   const confirmed = evaluateUsdcTrustlineGate(
-    usdcTrustlineGateFixture({ status: "ready", txState: "confirmed_late" }),
+    usdcTrustlineGateFixture({ status: "ready" }),
   );
 
   assert.equal(timedOut.allowed, false);

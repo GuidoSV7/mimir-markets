@@ -290,3 +290,22 @@ export function validateCSP(csp: string): CSPValidationResult {
  */
 export const FAIL_CLOSED_CSP =
   "default-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; upgrade-insecure-requests";
+
+/**
+ * Security headers matrix — the complete set expected on every route.
+ * Includes CSP plus additional hardening headers.
+ */
+export const SECURITY_HEADERS = {
+  "Content-Security-Policy": buildCSP(),
+  "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+  "X-Frame-Options": "DENY",
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "strict-origin-when-cross-origin",
+  "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=(self)",
+  "Cross-Origin-Opener-Policy": "same-origin-allow-popups",
+  "Cross-Origin-Resource-Policy": "same-origin",
+  "X-DNS-Prefetch-Control": "off",
+  "X-Permitted-Cross-Domain-Policies": "none",
+} as const;
+
+export type SecurityHeaderKey = keyof typeof SECURITY_HEADERS;

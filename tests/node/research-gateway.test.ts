@@ -9,7 +9,6 @@ import {
   MAX_REDIRECTS,
   MAX_RESPONSE_BYTES,
   budgetRemaining,
-  buildResearchIncidentBundle,
   commitReservation,
   gatewayFetch,
   invalidateIncompatibleResearchCache,
@@ -22,6 +21,7 @@ import {
   resetResearchCache,
   validateHop,
 } from "../../lib/research/gateway";
+import { buildResearchIncidentBundle } from "../../lib/research/telemetry";
 import { validateResearchContent } from "../../lib/research/content-validation";
 import { sha256Hex } from "../../lib/content-hash";
 

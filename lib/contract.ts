@@ -58,6 +58,7 @@ import { MIN_STAKE_USDC, unitsToUsdc, usdcToUnits } from "./usdc";
 import { normalizeCategoryId, ZERO_ADDRESS } from "./constants";
 import { guardChallenge, toCanonicalMode } from "./market-modes";
 import { checkWriteAllowed } from "./ops/flags";
+import { wrapStellarTransactionError } from "./settlement-retry";
 import {
   contractErrorFromRustError,
   contractReadErrorFromRustError,
@@ -75,7 +76,6 @@ import {
 import { availableCreatorLiquidityUnits } from "./payout";
 import { decodeHash32Hex } from "./content-hash";
 import { requireRoundingPolicyVersion } from "./rounding-policy";
-import { wrapStellarTransactionError } from "./settlement-retry";
 import { getDemoSecret } from "./demo-signers";
 import type { VSCacheFreshness } from "./vs-freshness";
 

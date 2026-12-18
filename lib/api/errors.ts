@@ -95,6 +95,10 @@ const SPECS: Record<ApiErrorCode, ErrorSpec> = {
   not_found: { status: 404, retryable: false },
   conflict: { status: 409, retryable: false },
 
+  // A failed If-Match / If-None-Match precondition means the caller's view of the
+  // resource is stale; re-reading and retrying with the new validator can succeed.
+  precondition_failed: { status: 412, retryable: true, retryAfterSeconds: 0 },
+
   rate_limited: { status: 429, retryable: true, retryAfterSeconds: 60, recoveryAction: "retry_later" },
   // A budget refills on a window boundary, so it is retryable but not soon.
   budget_exhausted: { status: 429, retryable: true, retryAfterSeconds: 3_600, recoveryAction: "retry_later" },
@@ -121,32 +125,12 @@ export interface ApiError extends ApiErrorShape {
      */
     trace_id?: string;
     /**
-     * Observation freshness of the data behind this response, when the route
-     * serves market observations. Uses the same shared shape as success responses
-     * (see `lib/api/schema.ts`), so clients read freshness identically everywhere.
+     * Structured source availability metadata attached when an upstream or
+     * read-index read fails, so callers can distinguish an unavailable source
+     * from an empty dataset.
      */
-    freshness?: ObservationFreshness;
+    sourceMeta?: FeedSourceMetadata;
   };
-}
-
-/**
- * Shared observation-freshness descriptor, attached to feed, detail and
- * performance responses (and error bodies that serve observations).
- *
- * - `ledger`: trusted ledger sequence the observation was read at.
- * - `observed_at`: ISO-8601 time the observation was taken.
- * - `known_gaps`: explicit, machine-readable gap descriptors; empty when none.
- */
-export interface ObservationFreshness {
-  ledger: number;
-  observed_at: string;
-  known_gaps: ObservationGap[];
-}
-
-export interface ObservationGap {
-  from_ledger: number;
-  to_ledger: number;
-  reason: string;
 }
 
 export interface ApiErrorResult {
@@ -169,7 +153,7 @@ export function apiError(
     field?: string;
     retryAfterSeconds?: number;
     requestId?: string;
-    freshness?: ObservationFreshness;
+    sourceMeta?: FeedSourceMetadata;
   } = {},
 ): ApiErrorResult {
   const spec = SPECS[code];
@@ -183,7 +167,7 @@ export function apiError(
       ...(spec.recoveryAction !== undefined ? { recoveryAction: spec.recoveryAction } : {}),
       ...(opts.field ? { field: opts.field } : {}),
       ...(opts.requestId ? { requestId: opts.requestId } : {}),
-      ...(opts.freshness ? { freshness: cloneFreshness(opts.freshness) } : {}),
+      ...(opts.sourceMeta ? { sourceMeta: opts.sourceMeta } : {}),
     },
   };
   const headers: Record<string, string> = {};
@@ -204,18 +188,180 @@ export function apiError(
 }
 
 /**
- * Copy a freshness descriptor so callers cannot mutate a shared object after the
- * response has been built.
+ * Build a 503 `upstream_unavailable` error carrying deterministic
+ * unavailable-source metadata. Used when a read-index or upstream contract read
+ * fails and no verified fallback snapshot exists, so the failure never turns
+ * into a misleading `200` empty data response.
  */
-export function cloneFreshness(f: ObservationFreshness): ObservationFreshness {
+export function upstreamUnavailableError(
+  message = "Market read-index is unavailable; retry later",
+  opts: {
+    source?: FeedSourceKind;
+    reason?: FeedSourceFailureReason;
+    updatedAtMs?: number | null;
+    freshnessWindowMs?: number;
+    nowMs?: number;
+    retryAfterSeconds?: number;
+    requestId?: string;
+  } = {},
+): ApiErrorResult {
+  const sourceMeta = unavailableFeedSourceMetadata({
+    source: opts.source,
+    reason: opts.reason ?? "read_index_unavailable",
+    updatedAtMs: opts.updatedAtMs,
+    freshnessWindowMs: opts.freshnessWindowMs,
+    nowMs: opts.nowMs,
+  });
+  return apiError("upstream_unavailable", message, {
+    retryAfterSeconds: opts.retryAfterSeconds,
+    requestId: opts.requestId,
+    sourceMeta,
+  });
+}
+
+export type ReadIndexQueryInput<T> =
+  | {
+      ok: true;
+      items: readonly T[];
+      updatedAtMs?: number | null;
+      nextCursor?: number | null;
+      source?: FeedSourceKind;
+      freshnessWindowMs?: number;
+      nowMs?: number;
+    }
+  | {
+      ok: false;
+      message?: string;
+      reason?: FeedSourceFailureReason;
+      source?: FeedSourceKind;
+      freshnessWindowMs?: number;
+      nowMs?: number;
+      retryAfterSeconds?: number;
+      requestId?: string;
+      /**
+       * Optional previously-verified snapshot to serve in degraded/stale mode.
+       * When omitted (or when `updatedAtMs` is null and `items` is empty),
+       * the failed read-index query refuses with `503 upstream_unavailable`
+       * rather than fabricating a `200` empty feed.
+       */
+      fallback?: {
+        items: readonly T[];
+        updatedAtMs: number | null;
+        nextCursor?: number | null;
+      } | null;
+    };
+
+export type ReadIndexFeedBoundaryResult<T> =
+  | {
+      ok: true;
+      status: 200;
+      degraded: boolean;
+      body: VersionedMarketFeedResponse<T>;
+      headers: Record<string, string>;
+    }
+  | {
+      ok: false;
+      status: number;
+      degraded: true;
+      body: ApiError;
+      headers: Record<string, string>;
+      error: ApiErrorResult;
+    };
+
+/**
+ * Resolve a read-index query at the API boundary without turning a failed query
+ * into misleading successful empty data:
+ *
+ *  - **Healthy query (`ok: true`)**: returns 200 with `items` (including a
+ *    legitimately empty `[]` when no markets exist yet) and `live` or `cached`
+ *    (or `stale` if the index timestamp exceeded the stale threshold) source
+ *    metadata.
+ *  - **Failed query with a verified fallback snapshot**: returns 200 with the
+ *    fallback items and explicit `status: "stale"`, `stale: true`,
+ *    `degraded: true`, and `reason` metadata so callers know the feed is a stale
+ *    fallback rather than a live read.
+ *  - **Failed query without a verified fallback snapshot**: returns 503
+ *    `upstream_unavailable` with `sourceMeta.status === "unavailable"` instead of
+ *    a misleading 200 `{ items: [] }`.
+ */
+export function resolveReadIndexFeed<T>(
+  input: ReadIndexQueryInput<T>,
+): ReadIndexFeedBoundaryResult<T> {
+  if (input.ok) {
+    const cache = buildFeedSourceMetadata({
+      source: input.source ?? "index",
+      updatedAtMs: input.updatedAtMs ?? (input.nowMs ?? Date.now()),
+      freshnessWindowMs: input.freshnessWindowMs,
+      nowMs: input.nowMs,
+    });
+    const body = versionedMarketFeed({
+      items: input.items,
+      cache,
+      nextCursor: input.nextCursor,
+    });
+    return {
+      ok: true,
+      status: 200,
+      degraded: cache.degraded,
+      body,
+      headers: schemaVersionHeaders(),
+    };
+  }
+
+  const fallback = input.fallback;
+  const hasVerifiedFallback =
+    fallback !== null &&
+    fallback !== undefined &&
+    (fallback.items.length > 0 ||
+      (typeof fallback.updatedAtMs === "number" &&
+        Number.isFinite(fallback.updatedAtMs) &&
+        fallback.updatedAtMs > 0));
+
+  if (hasVerifiedFallback && fallback) {
+    const cache = staleFeedSourceMetadata({
+      source: input.source ?? "index",
+      updatedAtMs: fallback.updatedAtMs,
+      freshnessWindowMs: input.freshnessWindowMs,
+      nowMs: input.nowMs,
+      reason: input.reason ?? "read_index_query_failed",
+    });
+    const body = versionedMarketFeed({
+      items: fallback.items,
+      cache,
+      nextCursor: fallback.nextCursor,
+    });
+    return {
+      ok: true,
+      status: 200,
+      degraded: true,
+      body,
+      headers: schemaVersionHeaders(),
+    };
+  }
+
+  const error = upstreamUnavailableError(
+    input.message ?? "Market read-index is unavailable; retry later",
+    {
+      source: input.source ?? "index",
+      reason: input.reason ?? "read_index_unavailable",
+      updatedAtMs: fallback?.updatedAtMs ?? null,
+      freshnessWindowMs: input.freshnessWindowMs,
+      nowMs: input.nowMs,
+      retryAfterSeconds: input.retryAfterSeconds,
+      requestId: input.requestId,
+    },
+  );
+
   return {
-    ledger: f.ledger,
-    observed_at: f.observed_at,
-    known_gaps: f.known_gaps.map((g) => ({
-      from_ledger: g.from_ledger,
-      to_ledger: g.to_ledger,
-      reason: g.reason,
-    })),
+    ok: false,
+    status: error.status,
+    degraded: true,
+    body: error.body,
+    headers: {
+      ...schemaVersionHeaders(),
+      ...error.headers,
+    },
+    error,
   };
 }
 

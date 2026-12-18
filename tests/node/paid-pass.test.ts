@@ -34,7 +34,7 @@ test("a freshly issued pass verifies against the same plan", () => {
   const { pass, expiresAt } = issuePass(PAYER, PLAN, TTL);
   const claims = verifyPass(pass, PLAN);
   assert.ok(claims !== null, "verifyPass must return claims for a valid pass");
-  assert.equal(claims!.payer, PAYER.toLowerCase(), "payer is stored lowercased");
+  assert.equal(claims!.payer, PAYER, "payer strkey casing is preserved (#670)");
   assert.equal(claims!.plan, PLAN);
   assert.equal(claims!.exp, expiresAt);
 });
@@ -52,7 +52,7 @@ test("round-trip works for multiple payer / plan combinations", () => {
     const { pass } = issuePass(payer, plan, TTL);
     const claims = verifyPass(pass, plan);
     assert.ok(claims !== null, `round-trip must succeed for ${payer}/${plan}`);
-    assert.equal(claims!.payer, payer.toLowerCase());
+    assert.equal(claims!.payer, payer);
     assert.equal(claims!.plan, plan);
   }
 });
@@ -67,8 +67,8 @@ test("an expired pass returns null", () => {
   const payer = "user@test";
   const plan = "premium";
   const pastExp = Date.now() - 1; // 1 ms ago
-  // Build the body the same way the module does: `${payer.toLowerCase()}.${exp}.${plan}`
-  const body = `${payer.toLowerCase()}.${pastExp}.${plan}`;
+  // Build the body the same way the module does: `${payer}.${exp}.${plan}`
+  const body = `${payer}.${pastExp}.${plan}`;
   const bodyB64 = Buffer.from(body).toString("base64url");
   // We cannot produce a valid MAC for this body without the secret, but we CAN
   // issue a legitimate pass and swap out only the body to trigger the expiry path.

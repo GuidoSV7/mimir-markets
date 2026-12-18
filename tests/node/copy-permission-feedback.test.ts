@@ -165,7 +165,8 @@ test("contract feedback: detects insufficient on-chain allowance and insufficien
     configuredSpender: MIMIR,
     now: NOW,
   });
-  assert.equal(lowBalance.status, "ready");
+  // #1054: an underfunded wallet cannot execute, so the permission is invalid, not ready.
+  assert.equal(lowBalance.status, "invalid");
   assert.equal(lowBalance.hasSufficientAllowance, true);
   assert.equal(lowBalance.hasSufficientBalance, false);
   assert.match(lowBalance.detail, /balance is below/i);

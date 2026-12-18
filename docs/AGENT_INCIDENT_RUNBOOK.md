@@ -4,9 +4,20 @@ Every switch, where it is enforced and how it rolls back: [`INCIDENT_KILL_SWITCH
 Every switch, where it is enforced and how it rolls back: [`INCIDENT_KILL_SWITCHES.md`](INCIDENT_KILL_SWITCHES.md). Switches take only the value `1`.
 For common contributor errors, runtime fixes, and Soroban contract error code mappings, see [`TROUBLESHOOTING.md`](TROUBLESHOOTING.md).
 
+## Oracle backlog health report
+
+To inspect the oracle settlement backlog without signing or submitting anything, use the backlog health report. It summarizes, for each unresolved claim:
+
+- unresolved age (time since the claim became eligible for settlement);
+- evidence status (fetched, missing, stale or failed);
+- counts of uncertain transactions (ambiguous submission outcomes awaiting reconciliation).
+
+The report is read-only and contains no private source data, evidence payloads, or signing seeds. Only identifiers, timestamps, statuses, and counts are emitted. It never loads a signer and cannot trigger a transaction. Soroban contract state remains authoritative; the report reflects the read index and fresh `get_claim` state where available.
+
+Use it to decide whether a backlog needs attention, for example when unresolved age grows or uncertain transaction counts are non-zero. Resolve uncertain transactions by reconciling the retained transaction hash as described above, not by editing the report or the read index.
 ## Trader position reconciliation after restart
 
-On restart, the trader worker compares its durable stake intents against positions observed on chain before issuing any new stake. Soroban contract state is authoritative; the Postgres read index is not consulted for this decision.
+On restart, the trader worker skips any claim on which its wallet already holds a stake before issuing a new one. Today that check reads the indexed challenger list, so it can only prevent a stake, never authorize one; Soroban contract state stays authoritative. The intent reconciliation helpers (`reconcileIntents` in `lib/agents/sequence-manager.ts`, `reconcileTraderPositions` in `lib/agents/store.ts`) implement the rules below but are not yet wired into the worker.
 
 - Intents confirmed on chain are marked settled locally and are not re-submitted.
 - Intents with no matching chain position and no uncertain submission are eligible for the normal policy path.
@@ -15,6 +26,7 @@ On restart, the trader worker compares its durable stake intents against positio
 To roll back this behavior, deploy the previous trader worker. Persisted intent records are additive and can be ignored by older code; no contract migration is required.
 
 1. Pause only the affected surface: `MIMIR_PAUSE_RESEARCH`, `MIMIR_PAUSE_X402_BUYING`, `MIMIR_PAUSE_COPY_EXECUTION`, or funded actions. For one actor use `RESEARCH_PAUSED_AGENT_IDS`, `MIMIR_PAUSED_X402_BUYERS`, or the wallet policy's `paused` bit. Withdrawal/read paths stay available.
+1. Pause only the affected surface: `MIMIR_PAUSE_RESEARCH`, `MIMIR_PAUSE_X402_BUYING`, `MIMIR_PAUSE_COPY_EXECUTION`, or funded actions. For one actor use `RESEARCH_PAUSED_AGENT_IDs`, `MIMIR_PAUSED_X402_BUYERS`, or the wallet policy's `paused` bit. Withdrawal/read paths stay available.
 2. Owner revokes the compromised operator immediately. Nonces and outstanding sessions are invalidated; do not rotate from the operator key.
 3. Owner registers/rotates to a fresh operator wallet, re-grants the minimum capabilities and sets conservative daily/session/position limits. Never reuse or upload the old private key.
 4. Reconcile agent request audit, copy execution attribution, x402 payment identifiers and onchain events from the last known-good timestamp. Duplicate idempotency keys and unknown targets are incident indicators.

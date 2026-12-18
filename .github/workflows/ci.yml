@@ -34,6 +34,9 @@ jobs:
         # fallback) — that is the fail-closed signal, surfaced by the next step.
         continue-on-error: true
         env:
+          # Pull requests diff against the target branch: without --base the driver
+          # reads pull_request.base.sha from GITHUB_EVENT_PATH. `event.before` is
+          # push-only and can point at a previous PR head after a force push.
           BEFORE: ${{ github.event.before }}
           EVENT_NAME: ${{ github.event_name }}
         run: |

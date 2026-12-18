@@ -5,7 +5,7 @@ import { motion, AnimatePresence } from "framer-motion";
 import { formatDeadline } from "@/lib/constants";
 import { useCountdown } from "@/lib/hooks";
 import { useLocale, useTranslations } from "next-intl";
-import { resolveCountdownLocale } from "@i18n/locale";
+import { resolveCountdownLocale } from "@/i18n/routing";
 
 interface LiveDeadlineProps {
   deadline: number;
@@ -152,7 +152,7 @@ export default function LiveDeadline({
               isCritical ? "animate-phase-glow" : ""
             }`}
             initial={{ width: "100%" }}
-            animate={{ width: `${Math.max(progress * 100, 1)}%`}}
+            animate={{ width: `${Math.max(progress * 100, 1)}%` }}
             transition={{ duration: 0.8, ease: [0.25, 0.46, 0.45, 0.94] }}
           />
         </div>

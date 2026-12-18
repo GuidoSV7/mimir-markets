@@ -905,7 +905,21 @@ test("ensureUsdcTrustline acquires enable_trustline without self-deadlocking and
 });
 
 test("WalletContextValue keeps all legacy fields intact and new signing fields optional", () => {
+  // Required fields added by later wallet PRs (capabilities, session revision,
+  // uncertain-submission recovery); not what this test is about.
+  const laterRequired = {} as Pick<
+    WalletContextValue,
+    | "capabilities"
+    | "checkTransactionCapability"
+    | "sessionRevision"
+    | "uncertainSubmission"
+    | "recordUncertainSubmission"
+    | "reconcileUncertainSubmission"
+    | "clearUncertainSubmission"
+    | "intentGeneration"
+  >;
   const legacyCompatibleContext: WalletContextValue = {
+    ...laterRequired,
     address: null,
     isConnected: false,
     isConnecting: false,

@@ -19,7 +19,7 @@ import {
   reduceMessagingReconnection,
   type MessagingReconnectionEvent,
   type MessagingReconnectionState,
-} from "../../lib/xmtp/reconnection-state.ts";
+} from "../../lib/xmtp/reconnection-state";
 import {
   clearXmtpDraft,
   MAX_STORED_DRAFT_LENGTH,
@@ -27,7 +27,7 @@ import {
   writeXmtpDraft,
   xmtpDraftStorageKey,
   type DraftStorage,
-} from "../../lib/xmtp/draft-store.ts";
+} from "../../lib/xmtp/draft-store";
 
 function run(events: MessagingReconnectionEvent[]): MessagingReconnectionState {
   return events.reduce(reduceMessagingReconnection, INITIAL_MESSAGING_RECONNECTION_STATE);

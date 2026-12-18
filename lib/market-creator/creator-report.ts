@@ -145,7 +145,7 @@ export function evaluateCreatorCandidate(
       resolutionUrl: candidate.resolutionUrl,
       deadline: candidate.deadline,
       disposition: "skip",
-      decisionCode: "duplicate",
+      decisionCode: "duplicate_candidate",
       rationale: "duplicate market detected against active claims or run batch",
       blockedBy: `duplicate signature ${signature}`,
       exposure,
@@ -154,7 +154,7 @@ export function evaluateCreatorCandidate(
       settlementMode: requestedMode,
       modifiers: [],
       disposition: "skip",
-      decisionCode: "duplicate",
+      decisionCode: "duplicate_candidate",
       rationale: report.rationale,
       blockedBy: report.blockedBy,
     };
@@ -244,7 +244,7 @@ export function evaluateCreatorCandidate(
       resolutionUrl: candidate.resolutionUrl,
       deadline: candidate.deadline,
       disposition: "skip",
-      decisionCode: "active_market_cap_exceeded",
+      decisionCode: "active_market_cap_reached",
       rationale: "active market cap reached",
       blockedBy: `${context.activeMarkets}/${policy.maxActiveMarkets} active`,
       exposure,
@@ -253,7 +253,7 @@ export function evaluateCreatorCandidate(
       settlementMode: requestedMode,
       modifiers: [],
       disposition: "skip",
-      decisionCode: "active_market_cap_exceeded",
+      decisionCode: "active_market_cap_reached",
       rationale: report.rationale,
       blockedBy: report.blockedBy,
     };
@@ -273,7 +273,7 @@ export function evaluateCreatorCandidate(
       resolutionUrl: candidate.resolutionUrl,
       deadline: candidate.deadline,
       disposition: "skip",
-      decisionCode: "global_exposure_exceeded",
+      decisionCode: "exposure_cap_exceeded",
       rationale: "would exceed the creator's global open exposure ceiling",
       blockedBy: exposureGate.blockedBy,
       exposure,
@@ -282,7 +282,7 @@ export function evaluateCreatorCandidate(
       settlementMode: requestedMode,
       modifiers: [],
       disposition: "skip",
-      decisionCode: "global_exposure_exceeded",
+      decisionCode: "exposure_cap_exceeded",
       rationale: report.rationale,
       blockedBy: report.blockedBy,
     };
@@ -310,9 +310,11 @@ export function evaluateCreatorCandidate(
 
   if (!categoryGate.allowed) {
     const decisionCode: CreatorDecisionCode =
-      categoryGate.reason === "category_disabled"
-        ? "category_disabled"
-        : "category_budget_exhausted";
+      categoryGate.reason === "cap_exceeded"
+        ? "category_budget_exhausted"
+        : categoryGate.reason === "category_disabled"
+          ? "category_disabled"
+          : "category_cap_invalid";
 
     const report: CreatorCandidateReport = {
       question: candidate.question,
@@ -324,7 +326,9 @@ export function evaluateCreatorCandidate(
       rationale:
         decisionCode === "category_disabled"
           ? "category disabled by operational flag"
-          : "category budget exhausted (per-category cap reached)",
+          : decisionCode === "category_cap_invalid"
+            ? "category cap policy, category, state or stake is invalid (fail closed)"
+            : "category budget exhausted (per-category cap reached)",
       blockedBy: categoryGate.blockedBy,
       exposure,
     };
@@ -446,9 +450,9 @@ export function generateCreatorReport(args: {
     totalSkipped: decisions.filter((d) => d.disposition === "skip").length,
     categoryBudgetExhausted: countsByDecisionCode["category_budget_exhausted"] ?? 0,
     sourceQualityRejected: countsByDecisionCode["source_quality_rejected"] ?? 0,
-    duplicates: countsByDecisionCode["duplicate"] ?? 0,
-    globalExposureExceeded: countsByDecisionCode["global_exposure_exceeded"] ?? 0,
-    activeMarketCapExceeded: countsByDecisionCode["active_market_cap_exceeded"] ?? 0,
+    duplicates: countsByDecisionCode["duplicate_candidate"] ?? 0,
+    globalExposureExceeded: countsByDecisionCode["exposure_cap_exceeded"] ?? 0,
+    activeMarketCapExceeded: countsByDecisionCode["active_market_cap_reached"] ?? 0,
     categoryDisabled: countsByDecisionCode["category_disabled"] ?? 0,
     countsByDecisionCode,
   };

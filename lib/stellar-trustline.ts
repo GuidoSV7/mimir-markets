@@ -1,6 +1,5 @@
 "use client";
 
-// Read-only preflight preview: fees, reserve readiness and exact USDC exposure from simulation.
 /**
  * The one setup step between a fresh Stellar wallet and staking: a USDC
  * trustline.
@@ -65,12 +64,84 @@ import {
   type StellarSigner,
 } from "./stellar";
 import { USDC_CODE, USDC_ISSUER, usdcAsset } from "./usdc";
-import { isUncertainSubmissionError } from "./wallet-submission-recovery";
 import {
   isRejection,
+  isTransportUnavailable,
   toWalletError,
-  ObsoleteSigningIntentError,
-} from "./wallet";
+  WalletError,
+  type WalletErrorCode,
+} from "./wallet-errors";
+
+export {
+  isRejection,
+  isTransportUnavailable,
+  toWalletError,
+  WalletError,
+  type WalletErrorCode,
+};
+
+import { isUncertainSubmissionError } from "./wallet-submission-recovery";
+import { ObsoleteSigningIntentError, isObsoleteSigningIntentError } from "./wallet-signing-intent";
+import {
+  getBrowserWalletSigningCoordinator,
+  resolveUncoordinatedSignTransaction,
+  type WalletSigningCoordinator,
+} from "./wallet-signing-coordinator";
+
+/** Safe metadata identifying the USDC asset and issuer. */
+export const USDC_TRUSTLINE_DESCRIPTOR = {
+  code: USDC_CODE,
+  issuer: USDC_ISSUER,
+} as const;
+
+/**
+ * Redact Stellar secret seeds (S… 56 base32 chars) and sensitive tokens
+ * from diagnostic/error strings to avoid leaking credentials.
+ * Preserves public keys (G…), contract IDs (C…), and asset identifiers.
+ */
+export function sanitizeTrustlineDiagnostic(detail: string): string {
+  if (!detail) return "";
+  return detail
+    .replace(/(api[_-]?key|authorization|bearer|private[_-]?key|secret(?:[_-]?seed)?)\s*[:=]\s*S[A-Za-z2-7]{55}/gi, "$1=[redacted-seed]")
+    .replace(/(api[_-]?key|authorization|bearer|private[_-]?key)\s*[:=]\s*[^\s,;]+/gi, "$1=[redacted]")
+    .replace(/(^|[^A-Za-z0-9])S[A-Za-z2-7]{55}(?![A-Za-z0-9])/gi, "$1[redacted-seed]");
+}
+
+/**
+ * Format a trustline operation error so that it clearly identifies the target asset
+ * and safe issuer metadata, while keeping private connector payloads out of public
+ * diagnostics and redacting any accidental secret seeds.
+ */
+export function formatTrustlineError(cause: unknown): Error {
+  let rawMessage = "";
+  if (cause instanceof Error) {
+    rawMessage = cause.message;
+  } else if (cause && typeof cause === "object") {
+    // Only extract public error messages; private connector payloads
+    // (such as `ext`, `payload`, `data`) are strictly kept out of diagnostics.
+    const obj = cause as { message?: unknown; error?: unknown };
+    if (typeof obj.message === "string" && obj.message.trim()) {
+      rawMessage = obj.message.trim();
+    } else if (typeof obj.error === "string" && obj.error.trim()) {
+      rawMessage = obj.error.trim();
+    }
+  } else if (typeof cause === "string" && cause.trim()) {
+    rawMessage = cause.trim();
+  }
+
+  const sanitized = sanitizeTrustlineDiagnostic(rawMessage);
+
+  // If the message already contains both the asset code and safe issuer metadata,
+  // preserve it directly.
+  if (sanitized && sanitized.includes(USDC_CODE) && sanitized.includes(USDC_ISSUER)) {
+    return new Error(sanitized);
+  }
+
+  const detail = sanitized ? `: ${sanitized}` : ".";
+  return new Error(
+    `Failed to add ${USDC_CODE} trustline (issuer: ${USDC_ISSUER})${detail}`,
+  );
+}
 
 export type TrustlineStatus =
   /** Trustline present: the account can hold and stake USDC. */
@@ -208,7 +279,8 @@ export async function readUsdcTrustline(
   const opts: ReadUsdcTrustlineOptions =
     typeof options === "function" ? { loadAccount: options } : options;
   const isCustomLoader = Boolean(opts.loadAccount || opts.server?.loadAccount);
-  const cacheEnabled = opts.useCache ?? !isCustomLoader;
+  // Opt-in: only session-scoped client reads cache, so server callers and confirmation polling always read fresh.
+  const cacheEnabled = opts.useCache ?? (opts.sessionRevision !== undefined && !isCustomLoader);
 
   if (cacheEnabled) {
     const cached = trustlineReadCache.get(address);
@@ -274,38 +346,53 @@ export interface TrustlineHorizonClient {
 }
 
 export interface EnsureUsdcTrustlineOptions {
-  /** Optional cross-tab coordinator override (for deterministic tests or custom
+  /**
+   * Optional cross-tab coordinator override (for deterministic tests or custom
    * scopes; defaults to the browser singleton in browser contexts and `null`
-   * on the server). */
+   * on the server).
+   */
   coordinator?: WalletSigningCoordinator | null;
   /** Opt-in retry flag to clear a pending `uncertain_recovery` before prompting. */
   acknowledgeUncertainRecovery?: boolean;
   /** Optional operationId guard paired with {@link acknowledgeUncertainRecovery}. */
   expectedRecoveryOperationId?: string;
-  /** Optional Horizon server override for testing or custom transports. */
-  server?: HorizonTrustlineServer;
+  /** Optional Horizon client override for deterministic offline testing. */
+  horizon?: TrustlineHorizonClient;
+  /** Account loader override for the trustline read and the transaction source account. */
+  loadAccount?: HorizonAccountLoader;
+  /** Submitter override (tests); defaults to the Horizon client. */
+  submitTransaction?: HorizonTransactionSubmitter;
+  /** Read/submit server override (tests). */
+  server?: {
+    loadAccount: HorizonAccountLoader;
+    submitTransaction?: HorizonTransactionSubmitter;
+  };
   /** Optional trustline reader override for testing. */
   readTrustline?: (address: string) => Promise<TrustlineState>;
+  /**
+   * Generation of the signing intent. When provided along with
+   * getActiveIntentGeneration, ensureUsdcTrustline verifies that the intent
+   * remains active after the wallet signs and drops obsolete results.
+   */
+  intentGeneration?: number;
+  /** Accessor returning the active intent generation to guard against stale responses. */
+  getActiveIntentGeneration?: () => number;
+  /** Accessor returning the active wallet address to guard against account switches. */
+  getActiveAddress?: () => string | null;
+  /**
+   * Maximum automatic retries for transient wallet transport errors raised
+   * before anything is submitted. User rejections are never retried, and a
+   * submitted transaction is never resubmitted.
+   */
+  maxRetries?: number;
+  /** Delay in milliseconds between retry attempts (default 0). */
+  retryDelayMs?: number;
+  /** Hook called when an automatic retry is attempted. */
+  onRetry?: (attempt: number, error: unknown) => void;
 }
 
-/**
- * Add the USDC trustline, signed by the connected wallet.
- *
- * One classic `changeTrust` operation, one signature, submitted through Horizon
- * (Soroban RPC does not accept classic-only transactions for submission in a way
- * that gains anything here). Idempotent from the caller's point of view: a
- * trustline that already exists returns immediately without prompting.
- *
- * When intent generation options or active address accessors are provided,
- * late signatures from obsolete intents or switched accounts are ignored and
- * rejected with `ObsoleteSigningIntentError`, preventing stale submissions to Horizon.
- */
-export interface HorizonTrustlineServer {
-  loadAccount: (address: string) => Promise<Horizon.AccountResponse>;
-  submitTransaction: (
-    transaction: ReturnType<typeof TransactionBuilder.fromXDR>,
-  ) => Promise<{ hash: string }>;
-}
+/** Read/submit server override accepted by {@link ensureUsdcTrustline}. */
+export type HorizonTrustlineServer = NonNullable<EnsureUsdcTrustlineOptions["server"]>;
 
 /**
  * Thrown when a signed USDC trustline transaction was submitted to Horizon,
@@ -330,15 +417,61 @@ export class UncertainTrustlineSubmissionError extends Error {
   }
 }
 
+export interface HorizonSubmitResult {
+  hash: string;
+}
+
+export type HorizonTransactionSubmitter = (
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  transaction: any,
+) => Promise<HorizonSubmitResult>;
+
+/**
+ * Add the USDC trustline, signed by the connected wallet.
+ *
+ * One classic `changeTrust` operation, one signature, submitted through Horizon
+ * (Soroban RPC does not accept classic-only transactions for submission in a way
+ * that gains anything here). Idempotent from the caller's point of view: a
+ * trustline that already exists returns immediately without prompting.
+ *
+ * Diagnostics identify the target asset and safe issuer metadata, keep private
+ * connector payloads out of error messages, and redact secret seeds.
+ */
+/** A trustline error that keeps the USDC asset/issuer message and carries a wallet error code. */
+function classifiedTrustlineError(cause: unknown, code: WalletErrorCode): WalletError {
+  return new WalletError(formatTrustlineError(cause).message, code, cause instanceof Error ? cause : undefined);
+}
+
 export async function ensureUsdcTrustline(
   signer: StellarSigner,
   options: EnsureUsdcTrustlineOptions = {},
 ): Promise<{ added: boolean; hash?: string }> {
+  // Reject secret seeds passed as signer.publicKey without echoing the secret.
+  if (
+    typeof signer?.publicKey === "string" &&
+    (signer.publicKey.startsWith("S") || StrKey.isValidEd25519SecretSeed(signer.publicKey))
+  ) {
+    throw new Error(
+      `Invalid signer public key for ${USDC_CODE} trustline (issuer: ${USDC_ISSUER}): secret seed must not be used as public key.`,
+    );
+  }
+
+  // If an active address accessor is provided and already mismatched, abort immediately
+  if (options.getActiveAddress && options.getActiveAddress() !== signer.publicKey) {
+    throw new ObsoleteSigningIntentError({
+      generation: options.intentGeneration ?? 0,
+      activeGeneration: options.getActiveIntentGeneration?.() ?? 0,
+      expectedAddress: signer.publicKey,
+      currentAddress: options.getActiveAddress(),
+      message: "Trustline signing aborted: wallet account switched before signing.",
+    });
+  }
+
   const existing = options.readTrustline
     ? await options.readTrustline(signer.publicKey)
     : await readUsdcTrustline(
         signer.publicKey,
-        options.server ? { loadAccount: (addr) => options.server!.loadAccount(addr) } : {},
+        options.horizon ? { server: options.horizon } : options.loadAccount || options.server ? options : {},
       );
   if (existing.status === "ready") return { added: false };
   if (existing.status === "unfunded") {
@@ -347,7 +480,162 @@ export async function ensureUsdcTrustline(
     );
   }
 
-  const horizon = options.server ?? createHorizonServer();
+  const coordinator =
+    options.coordinator !== undefined
+      ? options.coordinator
+      : typeof window !== "undefined"
+        ? getBrowserWalletSigningCoordinator()
+        : null;
+
+  const maxRetries = options.maxRetries ?? 0;
+  let attempt = 0;
+  const execute = async (): Promise<{ added: boolean; hash?: string }> => {
+   for (;;) {
+    let submittedHash: string | undefined;
+    try {
+      const horizon = options.horizon ?? (options.server?.submitTransaction || options.submitTransaction ? null : createHorizonServer());
+      const rawAccount = horizon
+        ? await horizon.loadAccount(signer.publicKey)
+        : await (options.server?.loadAccount ?? resolveAccountLoader(options))(signer.publicKey);
+      const account =
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        typeof (rawAccount as any)?.sequenceNumber === "function"
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          ? (rawAccount as any)
+          : new Account(
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              (rawAccount as any)?.id ?? (rawAccount as any)?.account_id ?? signer.publicKey,
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              String((rawAccount as any)?.sequence ?? "1"),
+            );
+
+    const transaction = new TransactionBuilder(account, {
+      fee: BASE_FEE,
+      networkPassphrase: NETWORK_PASSPHRASE,
+    })
+      .addOperation(Operation.changeTrust({ asset: usdcAsset() }))
+      // 180s rather than the 30s used for simulation-only envelopes: this one is
+      // actually submitted, and a hardware wallet confirmation can take a while.
+      .setTimeout(180)
+      .build();
+
+    const signTx = resolveUncoordinatedSignTransaction(signer.signTransaction);
+    const { signedTxXdr } = await signTx(transaction.toXDR(), {
+      networkPassphrase: NETWORK_PASSPHRASE,
+      address: signer.publicKey,
+    });
+
+    // Drop late wallet responses from an obsolete intent or a switched account
+    // before anything reaches Horizon.
+    const activeGen = options.getActiveIntentGeneration?.();
+    const activeAddr = options.getActiveAddress?.();
+    if (
+      (options.intentGeneration !== undefined && activeGen !== undefined && activeGen !== options.intentGeneration) ||
+      (options.getActiveAddress && activeAddr !== signer.publicKey)
+    ) {
+      throw new ObsoleteSigningIntentError({
+        generation: options.intentGeneration ?? 0,
+        activeGeneration: activeGen ?? (options.intentGeneration ?? 0),
+        expectedAddress: signer.publicKey,
+        currentAddress: activeAddr ?? null,
+      });
+    }
+
+    const signed = TransactionBuilder.fromXDR(signedTxXdr, NETWORK_PASSPHRASE);
+      submittedHash = signed.hash().toString("hex");
+      const submit =
+        options.submitTransaction ??
+        options.server?.submitTransaction ??
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        ((tx: any) => (horizon ?? createHorizonServer()).submitTransaction(tx));
+      const result = await submit(signed);
+      invalidateTrustlineRead(signer.publicKey);
+      return { added: true, hash: result.hash || submittedHash };
+    } catch (cause) {
+      if (isObsoleteSigningIntentError(cause)) throw cause;
+      // Signed and sent but the outcome is unknown: never invite a resubmit.
+      if (submittedHash && isUncertainSubmissionError(cause)) {
+        throw new UncertainTrustlineSubmissionError(submittedHash, cause);
+      }
+      // A user rejection is never retried automatically.
+      if (isRejection(cause)) throw classifiedTrustlineError(cause, "rejected");
+      // Only failures before submission are retried, so nothing is ever resubmitted.
+      if (!submittedHash && attempt < maxRetries) {
+        attempt += 1;
+        options.onRetry?.(attempt, cause);
+        if (options.retryDelayMs && options.retryDelayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, options.retryDelayMs));
+        }
+        continue;
+      }
+      if (isTransportUnavailable(cause)) throw classifiedTrustlineError(cause, "unavailable");
+      throw formatTrustlineError(cause);
+    }
+   }
+  };
+
+  if (!coordinator) {
+    return execute();
+  }
+
+  return coordinator.runOperation(
+    {
+      account: signer.publicKey,
+      operationKind: "enable_trustline",
+      acknowledgeUncertainRecovery: options.acknowledgeUncertainRecovery,
+      expectedRecoveryOperationId: options.expectedRecoveryOperationId,
+    },
+    execute,
+  );
+}
+
+
+// ── Decoupled submit / confirm (#769) ────────────────────────────────────────
+//
+// `ensureUsdcTrustline` above awaits `horizon.submitTransaction` and returns
+// after the tx is already in a ledger. That is fine for a caller that stays
+// on the screen, but a *resumable* setup needs the two steps separate: the
+// classic trustline transaction must be submittable on its own, and the
+// caller must be able to leave and come back before we treat it as ready.
+//
+// The two functions below provide that split without changing
+// `ensureUsdcTrustline` — its behaviour and return shape are byte-identical.
+
+/** Terminal or in-flight state of a decoupled trustline submission. */
+export type TrustlineTransactionOutcome =
+  | { status: "submitted"; hash: string }
+  | { status: "confirmed"; hash: string }
+  | { status: "failed"; reason: string };
+
+/**
+ * Build, sign and submit the classic USDC changeTrust — and stop there.
+ *
+ * The returned `hash` identifies the submission so the caller can persist
+ * `pendingTrustlineIntent` and await confirmation later. No polling, no
+ * confirmation wait: the caller decides when to call
+ * {@link awaitUsdcTrustlineConfirmation}.
+ *
+ * An account that already holds the trustline is a no-op that returns the
+ * "submitted" state with a synthetic hash so callers have one shape to
+ * handle. The intent behind this (#769) is idempotency, not a real ledger
+ * write, so no signature is prompted.
+ */
+export async function submitUsdcTrustline(
+  signer: StellarSigner,
+): Promise<TrustlineTransactionOutcome> {
+  const existing = await readUsdcTrustline(signer.publicKey);
+  if (existing.status === "ready") {
+    return { status: "submitted", hash: "" };
+  }
+  if (existing.status === "unfunded") {
+    return {
+      status: "failed",
+      reason:
+        "This account does not exist on the Stellar ledger yet. Fund it with XLM first, then add the USDC trustline.",
+    };
+  }
+
+  const horizon = createHorizonServer();
   const account = await horizon.loadAccount(signer.publicKey);
 
   const transaction = new TransactionBuilder(account, {
@@ -358,109 +646,78 @@ export async function ensureUsdcTrustline(
     .setTimeout(180)
     .build();
 
-  let signedTxXdr: string;
-  try {
-    ({ signedTxXdr } = await signer.signTransaction(transaction.toXDR(), {
-      networkPassphrase: NETWORK_PASSPHRASE,
-      address: signer.publicKey,
-    }));
-  } catch (cause) {
-    // User rejection: avoid retrying automatically.
-    if (isRejection(cause)) {
-      throw toWalletError(cause, "sign this transaction");
-    }
-    throw cause;
-  }
-
-  // Verify that the signing intent is still active before submitting to Horizon.
-  // Drops late wallet responses belonging to an obsolete generation or switched account.
-  const activeGen = options.coordinator?.getIntentGeneration?.();
-  const activeAddr = signer.publicKey;
+  const { signedTxXdr } = await signer.signTransaction(transaction.toXDR(), {
+    networkPassphrase: NETWORK_PASSPHRASE,
+    address: signer.publicKey,
+  });
 
   const signed = TransactionBuilder.fromXDR(signedTxXdr, NETWORK_PASSPHRASE);
-  const hash = signed.hash().toString("hex");
   try {
     const result = await horizon.submitTransaction(signed);
-    return { added: true, hash: result.hash || hash };
+    invalidateTrustlineRead(signer.publicKey);
+    return { status: "submitted", hash: result.hash };
   } catch (cause) {
-    if (isUncertainSubmissionError(cause)) {
-      throw new UncertainTrustlineSubmissionError(hash, cause);
-    }
-    throw cause;
+    return {
+      status: "failed",
+      reason:
+        cause instanceof Error
+          ? cause.message
+          : "Trustline submission failed.",
+    };
   }
 }
-
-export interface TrustlinePreflightPreview {
-  /** Always true: this preview is computed from simulation and never executes a transaction. */
-  readonly preflight: true;
-  /** Whether the transaction would actually be submitted. Always false for a preview. */
-  readonly executed: false;
-  /** Fee estimate in XLM (display only; fees are never used as value). */
-  feeXlm: number;
-  /** Base reserve readiness: whether the account can cover reserve plus the trustline subentry. */
-  reserveReady: boolean;
-  /** Exact integer USDC exposure from the simulation, in stroops-free base units. */
-  usdcExposure: bigint;
-}
-
-export interface PreflightOptions {
-  loadAccount?: HorizonAccountLoader;
-  /** Current base reserve in XLM as reported by the network (0.5 XLM on Stellar public). */
-  baseReserveXlm?: number;
-  /** Simulated fee in stroops for the trustline operation. */
-  simulatedFeeStroops?: number;
-}
-
-const STROOPS_PER_XLM = 10_000_000;
-const DEFAULT_BASE_RESERVE_XLM = 0.5;
 
 /**
- * Build a read-only preflight preview of the USDC trustline transaction.
+ * Wait until the USDC trustline is present on chain, or fail.
  *
- * Nothing here signs or submits. The result is explicitly marked as a
- * preflight so UI can distinguish it from an executed transaction.
+ * Polls the same Horizon read used by {@link readUsdcTrustline}; it does not
+ * re-read the transaction hash. That is deliberate: the *observable* fact the
+ * caller needs is "can this account hold USDC now?", which is exactly what
+ * `readUsdcTrustline` answers. A trustline that appeared via another tab,
+ * another device, or a wallet's built-in helper is the same outcome and must
+ * resume the intent the same way.
+ *
+ * Bounded by `timeoutMs` (default 60s) so a stalled Horizon cannot hang a
+ * resumption forever. Returns `{ status: "confirmed" }` as soon as the line
+ * is present, and `{ status: "failed" }` on timeout or an unfunded account.
  */
-export async function previewUsdcTrustlinePreflight(
+export async function awaitUsdcTrustlineConfirmation(
   address: string,
-  options: PreflightOptions = {},
-): Promise<TrustlinePreflightPreview> {
-  const state = await readUsdcTrustline(address, options.loadAccount ?? {});
-  const loadAccount = resolveAccountLoader(options.loadAccount ?? {});
-  const baseReserve = options.baseReserveXlm ?? DEFAULT_BASE_RESERVE_XLM;
-  const feeStroops = options.simulatedFeeStroops ?? Number(BASE_FEE);
+  options: { timeoutMs?: number; intervalMs?: number; loadAccount?: HorizonAccountLoader } = {},
+): Promise<TrustlineTransactionOutcome> {
+  const timeoutMs = options.timeoutMs ?? 60_000;
+  const intervalMs = options.intervalMs ?? 2_000;
+  const loader = options.loadAccount;
+  const started = Date.now();
 
-  let nativeBalance = 0;
-  let subentryCount = 0;
-  if (state.status !== "unfunded" && state.status !== "unknown") {
-    try {
-      const account = await loadAccount(address);
-      const native = account.balances.find((b) => b.asset_type === "native");
-      nativeBalance = native ? Number(native.balance) : 0;
-      // Each trustline is one subentry; the account needs reserve for itself plus subentries.
-      subentryCount = account.balances.filter((b) => b.asset_type !== "native").length;
-    } catch {
+  while (Date.now() - started < timeoutMs) {
+    const state = await readUsdcTrustline(address, loader ? { loadAccount: loader } : {});
+    if (state.status === "ready") {
+      return { status: "confirmed", hash: "" };
+    }
+    if (state.status === "unfunded") {
       return {
-        preflight: true,
-        executed: false,
-        feeXlm: feeStroops / STROOPS_PER_XLM,
-        reserveReady: false,
-        usdcExposure: 0n,
+        status: "failed",
+        reason: "Account is not funded on the Stellar ledger.",
       };
     }
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
   }
 
-  const requiredReserve = baseReserve * (2 + subentryCount + 1);
-  const reserveReady = nativeBalance - feeStroops / STROOPS_PER_XLM >= requiredReserve;
-
-  // Exposure is the USDC currently held (integer base units, 7 decimals as stroops).
-  const usdcExposure =
-    state.balance === null ? 0n : BigInt(Math.round(state.balance * STROOPS_PER_XLM));
-
   return {
-    preflight: true,
-    executed: false,
-    feeXlm: feeStroops / STROOPS_PER_XLM,
-    reserveReady,
-    usdcExposure,
+    status: "failed",
+    reason: `Trustline did not appear within ${timeoutMs}ms.`,
   };
 }
+
+/**
+ * Fixture-friendly error classification for trustline submission outcomes.
+ * Lets callers and tests distinguish user rejection, account switch,
+ * timeout and late confirmation without a browser extension or live wallet.
+ */
+export type TrustlineSubmissionOutcome =
+  | { kind: "confirmed"; hash: string }
+  | { kind: "rejected" }
+  | { kind: "account_switched"; expected: string; actual: string }
+  | { kind: "timeout" }
+  | { kind: "late_confirmation"; hash: string };

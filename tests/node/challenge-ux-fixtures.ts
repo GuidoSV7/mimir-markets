@@ -327,7 +327,7 @@ export class FakeChallengeWallet {
       case "uncertain_timeout": {
         const err = new StellarTransactionError(
           next.message ?? "challenge_claim: RPC timed out awaiting ledger receipt",
-          { txHash: next.txHash, phase: "confirm" },
+          { txHash: next.txHash, phase: "result" },
         );
         throw err;
       }

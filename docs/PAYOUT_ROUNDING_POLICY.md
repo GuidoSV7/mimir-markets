@@ -27,7 +27,7 @@ their signatures and response encodings. New integrations can require a policy:
   net credited with the existing payout authorization and duplicate protection.
 
 The required version must be exactly `1`. Other values fail with
-`UnsupportedRoundingPolicyVersion` (**contract error 50**) before reading the
+`UnsupportedRoundingPolicyVersion` (**contract error 51**) before reading the
 claim/roster, accruing fees or transferring funds. The remedy is to read a
 supported preview and update the client policy. Repeating the same unsupported
 request cannot succeed.

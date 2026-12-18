@@ -233,6 +233,7 @@ test("ensureUsdcTrustline: automatically invalidates read context on successful 
   let submitCalled = false;
   const mockAccount = {
     id: ACCOUNT_A,
+    accountId: () => ACCOUNT_A,
     sequenceNumber: () => "100",
     incrementSequenceNumber: () => {},
   };

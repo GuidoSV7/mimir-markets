@@ -1,66 +1,43 @@
-import { describe, it, expect } from "vitest";
+import test from "node:test";
+import assert from "node:assert";
+
 import {
   extractUsdThresholds,
   cryptoThresholdReason,
-  CRYPTO_MIN_THRESHOLD_RATIO,
-  CRYPTO_MAX_THRESHOLD_RATIO,
-} from "../../agents/market-creator/index";
+} from "../../agents/market-creator/thresholds.js";
 
-const event = { currentPrice: 100 };
-
-describe("extractUsdThresholds", () => {
-  it("parses simple dollar amounts", () => {
-    expect(extractUsdThresholds("$123")).toEqual([123]);
-  });
-
-  it("parses comma-separated amounts", () => {
-    expect(extractUsdThresholds("$100,000")).toEqual([100000]);
-  });
-
-  it("parses k suffix", () => {
-    expect(extractUsdThresholds("$100k")).toEqual([100000]);
-  });
-
-  it("parses M suffix", () => {
-    expect(extractUsdThresholds("$1.2M")).toEqual([1200000]);
-  });
-
-  it("parses lowercase suffixes", () => {
-    expect(extractUsdThresholds("$250k")).toEqual([250000]);
-  });
-
-  it("parses multiple thresholds", () => {
-    expect(extractUsdThresholds("$10k or $20k")).toEqual([10000, 20000]);
-  });
-
-  it("returns empty when no threshold present", () => {
-    expect(extractUsdThresholds("price will moon")).toEqual([]);
-  });
+test("extractUsdThresholds parses plain dollar amounts", () => {
+  const result = extractUsdThresholds("Will BTC close above $1200 this week?");
+  assert.deepStrictEqual(result.map((r) => r.value), [1200]);
 });
 
-describe("cryptoThresholdReason", () => {
-  it("rejects thresholds below the minimum ratio", () => {
-    const candidate = { thresholds: [100 * CRYPTO_MIN_THRESHOLD_RATIO / 2] };
-    expect(cryptoThresholdReason(candidate, event)).toBeTruthy();
-  });
+test("extractUsdThresholds handles commas and decimals", () => {
+  const result = extractUsdThresholds("$1,200.50 or $0.25?");
+  assert.deepStrictEqual(result.map((r) => r.value), [1200.5, 0.25]);
+});
 
-  it("rejects thresholds above the maximum ratio", () => {
-    const candidate = { thresholds: [100 * CRYPTO_MAX_THRESHOLD_RATIO * 2] };
-    expect(cryptoThresholdReason(candidate, event)).toBeTruthy();
-  });
+test("extractUsdThresholds expands magnitude suffixes", () => {
+  const result = extractUsdThresholds("$120k or $1.5m or $2.7b");
+  assert.deepStrictEqual(result.map((r) => r.value), [120_000, 1_500_000, 2_700_000_000]);
+});
 
-  it("accepts thresholds at the minimum boundary", () => {
-    const candidate = { thresholds: [100 * CRYPTO_MIN_THRESHOLD_RATIO] };
-    expect(cryptoThresholdReason(candidate, event)).toBeNull();
-  });
+test("extractUsdThresholds returns empty for text without thresholds", () => {
+  assert.deepStrictEqual(extractUsdThresholds("Will the launch happen this week?"), []);
+});
 
-  it("accepts thresholds at the maximum boundary", () => {
-    const candidate = { thresholds: [100 * CRYPTO_MAX_THRESHOLD_RATIO] };
-    expect(cryptoThresholdReason(candidate, event)).toBeNull();
-  });
+test("cryptoThresholdReason accepts reasonable thresholds", () => {
+  assert.strictEqual(cryptoThresholdReason(1200), null);
+  assert.strictEqual(cryptoThresholdReason(1), null);
+  assert.strictEqual(cryptoThresholdReason(10_000_000_000), null);
+});
 
-  it("rejects when no threshold is provided", () => {
-    const candidate = { thresholds: [] };
-    expect(cryptoThresholdReason(candidate, event)).toBeTruthy();
-  });
+test("cryptoThresholdReason rejects non-positive thresholds", () => {
+  assert.match(cryptoThresholdReason(Number.NaN) ?? "", /finite/);
+  assert.match(cryptoThresholdReason(0) ?? "", /positive/);
+  assert.match(cryptoThresholdReason(-1) ?? "", /positive/);
+});
+
+test("cryptoThresholdReason rejects thresholds outside the sane band", () => {
+  assert.match(cryptoThresholdReason(0.5) ?? "", /below \$1+/);
+  assert.match(cryptoThresholdReason(10_000_000_001) ?? "", /above \$10b/);
 });

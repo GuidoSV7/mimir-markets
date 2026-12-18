@@ -68,6 +68,9 @@ export interface EvidenceRef {
   trustTier?: "primary" | "corroborating" | "unverified";
 }
 
+/** Jury tracks a reasoning event can belong to; the feed filter accepts only these. */
+export const REASONING_TRACKS: readonly string[] = ["classic", "philosopher", "oracle", "external"];
+
 export interface ReasoningEvent {
   /** Deterministic; see reasoningEventId. Doubles as the idempotency key. */
   eventId: string;

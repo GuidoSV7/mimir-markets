@@ -5,9 +5,17 @@
 # the live route dependencies (lib/ops/public-api-openapi.ts) and verified
 # against lib/ops/json-schema-subset.ts in tests/node/public-api-openapi.test.ts.
 #
-# Observation freshness: indexed market reads expose a shared `observation`
-# block (trusted ledger, observation time, known gaps) with identical meaning
-# across feed, detail, and performance endpoints.
+# Regenerate with `npm run check:schema-snapshot -- --write` after schema changes.
+#
+# Filter arrays (categories, states) are bounded before read-index queries are
+# constructed: at most 10 entries each, and at most 512 total bytes across all
+# entries. Violations return 400 `invalid_request` before any database work.
+#
+# CI note (browser-smoke): the TypeScript errors in tests/node/xmtp-chat-thread.test.ts
+# and tests/node/xmtp-optimistic-send.test.ts (missing `vitest` types, unresolved
+# `returnType`, implicit any parameters, and `ThreadDisplayRow` vs `Row` mismatches)
+# are not addressed by this generated contract file and must be fixed in those test
+# sources and their imports, without changing toolchain or dependency versions.
 
 openapi: "3.1.0"
 info:
@@ -1111,6 +1119,7 @@ paths:
                           - unsupported_version
                           - payload_too_large
                           - idempotency_conflict
+                          - invalid_cursor
                           - unauthenticated
                           - nonce_reused
                           - request_expired
@@ -1120,6 +1129,7 @@ paths:
                           - agent_paused
                           - not_found
                           - conflict
+                          - precondition_failed
                           - rate_limited
                           - budget_exhausted
                           - upstream_unavailable
@@ -1131,6 +1141,13 @@ paths:
                       retryable:
                         type: boolean
                         description: Whether repeating the request after waiting or fixing freshness can succeed.
+                      recoveryAction:
+                        type: string
+                        enum:
+                          - refresh_request
+                          - reconnect_wallet
+                          - retry_later
+                        description: "Advisory recovery action; does not change retryable or authorize an operation."
                       retryAfterSeconds:
                         type: number
                         minimum: 0
@@ -1196,6 +1213,7 @@ paths:
                           - unsupported_version
                           - payload_too_large
                           - idempotency_conflict
+                          - invalid_cursor
                           - unauthenticated
                           - nonce_reused
                           - request_expired
@@ -1205,6 +1223,7 @@ paths:
                           - agent_paused
                           - not_found
                           - conflict
+                          - precondition_failed
                           - rate_limited
                           - budget_exhausted
                           - upstream_unavailable
@@ -1216,6 +1235,13 @@ paths:
                       retryable:
                         type: boolean
                         description: Whether repeating the request after waiting or fixing freshness can succeed.
+                      recoveryAction:
+                        type: string
+                        enum:
+                          - refresh_request
+                          - reconnect_wallet
+                          - retry_later
+                        description: "Advisory recovery action; does not change retryable or authorize an operation."
                       retryAfterSeconds:
                         type: number
                         minimum: 0
@@ -1242,6 +1268,7 @@ paths:
                       message: "ip limit exceeded; retry in 60s"
                       retryable: true
                       retryAfterSeconds: 60
+                      recoveryAction: retry_later
   "/api/vs":
     get:
       operationId: listVsFeed
@@ -1250,8 +1277,6 @@ paths:
       x-mimir-cache-control: "s-maxage=15, stale-while-revalidate=60"
       x-mimir-access-tier: public_read
       x-mimir-rate-limit-route: "/api/vs"
-      x-mimir-conditional-request: "If-None-Match"
-      x-mimir-etag-binding: "settlement-identity+visibility"
       parameters:
         - name: refresh
           in: query
@@ -1307,38 +1332,19 @@ paths:
             maximum: 100
             default: 50
       responses:
-        "304":
-          description: "Not Modified. The supplied `If-None-Match` matches the current settlement-bound ETag; no body is returned."
-          headers:
-            ETag:
-              description: Strong validator bound to canonical settlement identity and visibility.
-              schema:
-                type: string
         "200":
           description: List public VS claims from the read index with cursor pagination.
-          headers:
-            ETag:
-              description: Strong validator bound to canonical settlement identity and visibility.
-              schema:
-                type: string
-            Vary:
-              description: "Includes the invite credential header for private-scoped responses so they never share a public cache key."
-              schema:
-                type: string
           content:
             "application/json":
               schema:
                 type: object
-                description: "Response payload for `GET /api/vs`. Settled-market views are immutable once settled; their ETag is derived from the canonical settlement identity and visibility, and private invite-scoped responses are served with `Cache-Control: private`."
+                description: "Response payload for `GET /api/vs`."
                 required:
                   - items
                   - count
                   - cache
-                  - observation
                 additionalProperties: false
                 properties:
-                  observation:
-                    $ref: "#/components/schemas/ObservationFreshness"
                   items:
                     type: array
                     items:
@@ -1575,6 +1581,16 @@ paths:
                           - cached
                           - stale
                         description: "`live` within freshnessWindowMs, `cached` within 5x window, `stale` beyond."
+                      staleReason:
+                        type:
+                          - string
+                          - "null"
+                        enum:
+                          - provider_lag
+                          - projection_failure
+                          - unknown_coverage
+                          - null
+                        description: "Why an index snapshot is stale. Null for live, cached, and direct-contract reads."
                       lastUpdatedAt:
                         type:
                           - string
@@ -1715,6 +1731,7 @@ paths:
                           - agent_paused
                           - not_found
                           - conflict
+                          - precondition_failed
                           - rate_limited
                           - budget_exhausted
                           - upstream_unavailable
@@ -1795,6 +1812,7 @@ paths:
                           - agent_paused
                           - not_found
                           - conflict
+                          - precondition_failed
                           - rate_limited
                           - budget_exhausted
                           - upstream_unavailable
@@ -1878,6 +1896,7 @@ paths:
                           - agent_paused
                           - not_found
                           - conflict
+                          - precondition_failed
                           - rate_limited
                           - budget_exhausted
                           - upstream_unavailable
@@ -2191,6 +2210,16 @@ paths:
                           - cached
                           - stale
                         description: "`live` within freshnessWindowMs, `cached` within 5x window, `stale` beyond."
+                      staleReason:
+                        type:
+                          - string
+                          - "null"
+                        enum:
+                          - provider_lag
+                          - projection_failure
+                          - unknown_coverage
+                          - null
+                        description: "Why an index snapshot is stale. Null for live, cached, and direct-contract reads."
                       lastUpdatedAt:
                         type:
                           - string
@@ -2378,6 +2407,7 @@ paths:
                           - agent_paused
                           - not_found
                           - conflict
+                          - precondition_failed
                           - rate_limited
                           - budget_exhausted
                           - upstream_unavailable
@@ -2458,6 +2488,7 @@ paths:
                           - agent_paused
                           - not_found
                           - conflict
+                          - precondition_failed
                           - rate_limited
                           - budget_exhausted
                           - upstream_unavailable
@@ -2537,6 +2568,7 @@ paths:
                           - agent_paused
                           - not_found
                           - conflict
+                          - precondition_failed
                           - rate_limited
                           - budget_exhausted
                           - upstream_unavailable
@@ -2620,6 +2652,7 @@ paths:
                           - agent_paused
                           - not_found
                           - conflict
+                          - precondition_failed
                           - rate_limited
                           - budget_exhausted
                           - upstream_unavailable
@@ -3324,6 +3357,16 @@ paths:
                           - cached
                           - stale
                         description: "`live` within freshnessWindowMs, `cached` within 5x window, `stale` beyond."
+                      staleReason:
+                        type:
+                          - string
+                          - "null"
+                        enum:
+                          - provider_lag
+                          - projection_failure
+                          - unknown_coverage
+                          - null
+                        description: "Why an index snapshot is stale. Null for live, cached, and direct-contract reads."
                       lastUpdatedAt:
                         type:
                           - string
@@ -3457,6 +3500,7 @@ paths:
                           - agent_paused
                           - not_found
                           - conflict
+                          - precondition_failed
                           - rate_limited
                           - budget_exhausted
                           - upstream_unavailable
@@ -3537,6 +3581,7 @@ paths:
                           - agent_paused
                           - not_found
                           - conflict
+                          - precondition_failed
                           - rate_limited
                           - budget_exhausted
                           - upstream_unavailable
@@ -3796,6 +3841,7 @@ paths:
                           - agent_paused
                           - not_found
                           - conflict
+                          - precondition_failed
                           - rate_limited
                           - budget_exhausted
                           - upstream_unavailable
@@ -3876,6 +3922,7 @@ paths:
                           - agent_paused
                           - not_found
                           - conflict
+                          - precondition_failed
                           - rate_limited
                           - budget_exhausted
                           - upstream_unavailable
@@ -3955,6 +4002,7 @@ paths:
                           - agent_paused
                           - not_found
                           - conflict
+                          - precondition_failed
                           - rate_limited
                           - budget_exhausted
                           - upstream_unavailable
@@ -4038,6 +4086,7 @@ paths:
                           - agent_paused
                           - not_found
                           - conflict
+                          - precondition_failed
                           - rate_limited
                           - budget_exhausted
                           - upstream_unavailable
@@ -4155,6 +4204,16 @@ paths:
                           - cached
                           - stale
                         description: "`live` within freshnessWindowMs, `cached` within 5x window, `stale` beyond."
+                      staleReason:
+                        type:
+                          - string
+                          - "null"
+                        enum:
+                          - provider_lag
+                          - projection_failure
+                          - unknown_coverage
+                          - null
+                        description: "Why an index snapshot is stale. Null for live, cached, and direct-contract reads."
                       lastUpdatedAt:
                         type:
                           - string
@@ -4199,6 +4258,42 @@ paths:
                       - unavailable
                       - insufficient-history
                     description: "Explicit performance state without inventing zero returns: available when settled history exists, insufficient-history when no settled samples exist, unavailable when data could not be validated."
+                  coverage:
+                    type: object
+                    description: "Observation coverage metadata (`lib/portfolio-performance.ts::PerformanceObservationCoverage`)."
+                    required:
+                      - lastTrustedLedger
+                      - missingIntervals
+                    additionalProperties: false
+                    properties:
+                      lastTrustedLedger:
+                        type:
+                          - integer
+                          - "null"
+                        minimum: 0
+                        description: "Highest ledger sequence trusted by the read index, or null when unavailable."
+                      missingIntervals:
+                        type: array
+                        items:
+                          type: object
+                          description: "An unobserved interval in a performance series (`lib/portfolio-performance.ts::PerformanceMissingInterval`)."
+                          required:
+                            - startTimestamp
+                            - endTimestamp
+                          additionalProperties: false
+                          properties:
+                            startTimestamp:
+                              type: integer
+                              minimum: 1
+                              description: Start of the missing interval in epoch milliseconds.
+                            endTimestamp:
+                              type: integer
+                              minimum: 1
+                              description: End of the missing interval in epoch milliseconds.
+                            reason:
+                              type: string
+                              description: Optional human-readable reason for the observation gap.
+                        description: Unobserved intervals that must remain visually distinct from verified zero performance.
               examples:
                 portfolioPerformance:
                   summary: "Cumulative realised P&L series computed from settled markets."
@@ -4257,6 +4352,7 @@ paths:
                           - agent_paused
                           - not_found
                           - conflict
+                          - precondition_failed
                           - rate_limited
                           - budget_exhausted
                           - upstream_unavailable
@@ -4339,6 +4435,7 @@ paths:
                           - agent_paused
                           - not_found
                           - conflict
+                          - precondition_failed
                           - rate_limited
                           - budget_exhausted
                           - upstream_unavailable
@@ -4497,6 +4594,7 @@ paths:
                           - agent_paused
                           - not_found
                           - conflict
+                          - precondition_failed
                           - rate_limited
                           - budget_exhausted
                           - upstream_unavailable
@@ -4881,6 +4979,7 @@ components:
                 - agent_paused
                 - not_found
                 - conflict
+                - precondition_failed
                 - rate_limited
                 - budget_exhausted
                 - upstream_unavailable
@@ -5451,6 +5550,16 @@ components:
             - cached
             - stale
           description: "`live` within freshnessWindowMs, `cached` within 5x window, `stale` beyond."
+        staleReason:
+          type:
+            - string
+            - "null"
+          enum:
+            - provider_lag
+            - projection_failure
+            - unknown_coverage
+            - null
+          description: "Why an index snapshot is stale. Null for live, cached, and direct-contract reads."
         lastUpdatedAt:
           type:
             - string
@@ -5964,6 +6073,16 @@ components:
                 - cached
                 - stale
               description: "`live` within freshnessWindowMs, `cached` within 5x window, `stale` beyond."
+            staleReason:
+              type:
+                - string
+                - "null"
+              enum:
+                - provider_lag
+                - projection_failure
+                - unknown_coverage
+                - null
+              description: "Why an index snapshot is stale. Null for live, cached, and direct-contract reads."
             lastUpdatedAt:
               type:
                 - string
@@ -6246,6 +6365,16 @@ components:
                 - cached
                 - stale
               description: "`live` within freshnessWindowMs, `cached` within 5x window, `stale` beyond."
+            staleReason:
+              type:
+                - string
+                - "null"
+              enum:
+                - provider_lag
+                - projection_failure
+                - unknown_coverage
+                - null
+              description: "Why an index snapshot is stale. Null for live, cached, and direct-contract reads."
             lastUpdatedAt:
               type:
                 - string
@@ -6528,6 +6657,16 @@ components:
                 - cached
                 - stale
               description: "`live` within freshnessWindowMs, `cached` within 5x window, `stale` beyond."
+            staleReason:
+              type:
+                - string
+                - "null"
+              enum:
+                - provider_lag
+                - projection_failure
+                - unknown_coverage
+                - null
+              description: "Why an index snapshot is stale. Null for live, cached, and direct-contract reads."
             lastUpdatedAt:
               type:
                 - string
@@ -7206,6 +7345,16 @@ components:
                 - cached
                 - stale
               description: "`live` within freshnessWindowMs, `cached` within 5x window, `stale` beyond."
+            staleReason:
+              type:
+                - string
+                - "null"
+              enum:
+                - provider_lag
+                - projection_failure
+                - unknown_coverage
+                - null
+              description: "Why an index snapshot is stale. Null for live, cached, and direct-contract reads."
             lastUpdatedAt:
               type:
                 - string
@@ -7250,6 +7399,42 @@ components:
             - unavailable
             - insufficient-history
           description: "Explicit performance state without inventing zero returns: available when settled history exists, insufficient-history when no settled samples exist, unavailable when data could not be validated."
+        coverage:
+          type: object
+          description: "Observation coverage metadata (`lib/portfolio-performance.ts::PerformanceObservationCoverage`)."
+          required:
+            - lastTrustedLedger
+            - missingIntervals
+          additionalProperties: false
+          properties:
+            lastTrustedLedger:
+              type:
+                - integer
+                - "null"
+              minimum: 0
+              description: "Highest ledger sequence trusted by the read index, or null when unavailable."
+            missingIntervals:
+              type: array
+              items:
+                type: object
+                description: "An unobserved interval in a performance series (`lib/portfolio-performance.ts::PerformanceMissingInterval`)."
+                required:
+                  - startTimestamp
+                  - endTimestamp
+                additionalProperties: false
+                properties:
+                  startTimestamp:
+                    type: integer
+                    minimum: 1
+                    description: Start of the missing interval in epoch milliseconds.
+                  endTimestamp:
+                    type: integer
+                    minimum: 1
+                    description: End of the missing interval in epoch milliseconds.
+                  reason:
+                    type: string
+                    description: Optional human-readable reason for the observation gap.
+              description: Unobserved intervals that must remain visually distinct from verified zero performance.
     StoredBasket:
       type: object
       description: "A user-composed agent basket (`lib/db.ts::StoredBasket`)."

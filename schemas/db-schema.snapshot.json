@@ -2,8 +2,8 @@
   "schemaVersion": 1,
   "hashAlgorithm": "sha256",
   "source": "lib/db.ts",
-  "fingerprint": "c154d3d070d0d650b42555d3e621d37e61124fa612b7c2e1027faf595b12f701",
-  "statementCount": 96,
+  "fingerprint": "d252fafb9d43d83c5b86cdd01cc49218470117bfdaf2273db3190c75cd7ec669",
+  "statementCount": 99,
   "tables": [
     "schema_migrations",
     "claims",
@@ -35,6 +35,7 @@
     "agent_revenue_attribution",
     "market_settlements",
     "market_proposals",
+    "proposal_review_history",
     "market_series",
     "profile_stats",
     "conviction_scores",
@@ -83,6 +84,8 @@
     "idx_market_proposals_disposition",
     "idx_market_proposals_review_status",
     "idx_market_proposals_queued",
+    "idx_proposal_review_history_proposal",
+    "idx_proposal_review_history_decision",
     "idx_basket_transfers_basket",
     "idx_basket_transfers_from",
     "idx_basket_transfers_to"

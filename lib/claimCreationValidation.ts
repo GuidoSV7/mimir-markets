@@ -66,7 +66,7 @@ export type ClaimCreationMessageKey =
   | "sourceRequired"
   | "settlementRuleRequired"
   | "moderationCheckFailed"
-  | "moderationNedsReview"
+  | "moderationNeedsReview"
   | "challengeIntentStale";
 
 /**
@@ -292,7 +292,7 @@ export function validateClaimCreationBeforeSign(input: ClaimCreationDraftInput):
       return {
         status: "stale",
         ok: false,
-        messageKey: "moderationNedsReview",
+        messageKey: "moderationNeedsReview",
         detail: "Moderation approval no longer matches the current draft.",
         messageParams: { codesLabel: "" },
       };
@@ -324,7 +324,7 @@ export function claimCreationDraftFixture(
 ): ClaimCreationDraftInput {
   const nowMs = overrides.nowMs ?? 1_800_000_000_000;
   return {
-    question: "Will BTC close above $100k before next Friday at 23:59 UT3?",
+    question: "Will BTC close above $100k before next Friday at 23:59 UTC?",
     creatorPosition: "BTC closes above $100k",
     opponentPosition: "BTC stays at or below $100k",
     resolutionUrl: "https://coingecko.com/en/coins/bitcoin",

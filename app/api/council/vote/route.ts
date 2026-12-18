@@ -58,7 +58,7 @@ async function handler(req: NextRequest): Promise<NextResponse> {
   const slug = (searchParams.get("persona") ?? "").toLowerCase().trim();
   const history = parseHistory(searchParams.get("history"));
 
-  // A handler error means no settlement, so an unservicable request costs nothing.
+  // A handler error means no settlement, so an unservable request costs nothing.
   const persona = getPersonaBySlug(slug);
   if (!persona) return NextResponse.json({ error: `unknown persona '${slug}'` }, { status: 400 });
   if (!persona.promptBias) {

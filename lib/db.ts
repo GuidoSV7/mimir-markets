@@ -8,6 +8,18 @@ import type { AgentTradeRow } from "@/lib/agents/performance";
 import type { AgentRecord } from "@/lib/agents/registry";
 import type { SpendPermissionRecord } from "@/lib/agents/spend-permissions";
 import type { CopyAuditRecord, CopyPermission } from "@/lib/copy-trading";
+import { buildProposalBacklogTriage, type ProposalBacklogTriageExport } from "./ops/proposal-triage";
+
+export type { ProposalBacklogTriageExport };
+import {
+  defaultReasonCodeForDecision,
+  isProposalReviewDecision,
+  isProposalReviewReasonCode,
+  type ProposalReviewDecision,
+  type ProposalReviewHistoryRecord,
+  type ProposalReviewReasonCode,
+  type RecordProposalReviewDecisionInput,
+} from "@/lib/proposal-review-history";
 import {
   enrichProposalWithExpiry,
   resolveProposalExpiryPolicyRevision,
@@ -1449,6 +1461,7 @@ export interface PaymentRow {
   facilitator: string | null;
   settled_at: number;
   created_at: number;
+  resource_digest?: string | null;
 }
 
 export interface PaymentsRevenueSummary {
@@ -1511,18 +1524,6 @@ export function getBigInt(value: unknown): bigint {
   return 0n;
 }
 
-export const REVIEW_STATUSES = [
-  "queued",
-  "in_review",
-  "approved",
-  "rejected",
-  "cancelled",
-  "stale",
-  "dependency_failed",
-] as const;
-
-export type ReviewStatus = (typeof REVIEW_STATUSES)[number];
-
 export interface MarketProposalRow {
   proposal_id: string;
   created_at: number;
@@ -1558,98 +1559,15 @@ export interface MarketProposalRow {
   failure_reason: string | null;
 }
 
-const PROPOSAL_REVIEW_SELECT_COLUMNS = `
-  proposal_id, created_at, question, creator_position, counter_position, category,
-  subject_type, settlement_mode, product_modifiers, mode_rationale, stake_policy,
-  context_pack_hash, resolution_url, settlement_rule, deadline, quality_score,
-  preflight_verdict, disposition, blocked_by, claim_id, review, review_status,
-  queued_at, claimed_at, reviewed_at, reviewer, failure_reason
-`;
-
 /**
  * Look up a single proposal by its `proposal_id`.
  * Returns `null` when the proposal is absent so callers can distinguish
- * an absent proposal from an expired one.
+ * an absent proposal from an expired one. Same read as {@link getProposal}.
  */
 export async function getProposalById(
   proposalId: string,
 ): Promise<Record<string, unknown> | null> {
-  const pool = await getDb();
-  const result = await execute(pool, {
-    sql: `SELECT ${PROPOSAL_REVIEW_SELECT_COLUMNS}
-          FROM market_proposals
-          WHERE proposal_id = ?
-          LIMIT 1`,
-    args: [proposalId],
-  });
-  return (result.rows[0] as Record<string, unknown> | undefined) ?? null;
-}
-
-export async function listProposalsForReview(
-  opts: {
-    status?: ReviewStatus | null;
-    limit?: number;
-    offset?: number;
-  } & ProposalExpiryOptions = {},
-): Promise<{
-  proposals: Array<EnrichedProposalRow<Record<string, unknown>>>;
-  limit: number;
-  offset: number;
-  evaluatedAtUtc: string;
-  policyRevision: string;
-}> {
-  const pool = await getDb();
-  const rawLimit =
-    typeof opts.limit === "number" && Number.isFinite(opts.limit)
-      ? Math.trunc(opts.limit)
-      : 50;
-  const rawOffset =
-    typeof opts.offset === "number" && Number.isFinite(opts.offset)
-      ? Math.trunc(opts.offset)
-      : 0;
-  const limit = Math.min(Math.max(rawLimit, 1), 200);
-  const offset = Math.max(rawOffset, 0);
-
-  let whereClause = "";
-  const args: unknown[] = [];
-  if (opts.status) {
-    whereClause = "WHERE review_status = ?";
-    args.push(opts.status);
-  }
-  args.push(limit, offset);
-
-  const result = await execute(pool, {
-    sql: `SELECT ${PROPOSAL_REVIEW_SELECT_COLUMNS}
-          FROM market_proposals
-          ${whereClause}
-          ORDER BY queued_at DESC NULLS LAST, created_at DESC
-          LIMIT ? OFFSET ?`,
-    args,
-  });
-
-  const nowMs =
-    typeof opts.now === "number" && Number.isFinite(opts.now)
-      ? Math.trunc(opts.now)
-      : Date.now();
-  const evaluatedAtUtc = toCanonicalUtc(nowMs);
-  const policyRevision = resolveProposalExpiryPolicyRevision(
-    opts.policyRevision ?? process.env.PROPOSAL_EXPIRY_POLICY_REVISION,
-  );
-  const expiryOptions: ProposalExpiryOptions = {
-    now: nowMs,
-    reviewTtlMs: opts.reviewTtlMs,
-    policyRevision,
-  };
-
-  return {
-    proposals: result.rows.map((row) =>
-      enrichProposalWithExpiry(row as Record<string, unknown>, expiryOptions),
-    ),
-    limit,
-    offset,
-    evaluatedAtUtc,
-    policyRevision,
-  };
+  return ((await getProposal(proposalId)) as unknown as Record<string, unknown> | null) ?? null;
 }
 
 /**
@@ -1823,47 +1741,6 @@ export async function markProposalDependencyFailed(proposalId: string, reason: s
   return (result.rowCount ?? 0) > 0;
 }
 
-export interface ListProposalsOptions {
-  status?: ReviewStatus | null;
-  limit?: number;
-  offset?: number;
-}
-
-export interface ListProposalsResult {
-  proposals: MarketProposalRow[];
-  limit: number;
-  offset: number;
-}
-
-/**
- * List proposals for review with optional status filtering and pagination.
- */
-export async function listProposalsForReview(
-  opts: ListProposalsOptions = {}
-): Promise<ListProposalsResult> {
-  const pool = await getDb();
-  let limit = typeof opts.limit === "number" && Number.isFinite(opts.limit) ? Math.trunc(opts.limit) : 50;
-  limit = Math.max(1, Math.min(200, limit));
-  let offset = typeof opts.offset === "number" && Number.isFinite(opts.offset) ? Math.trunc(opts.offset) : 0;
-  offset = Math.max(0, offset);
-
-  let sql = "SELECT * FROM market_proposals";
-  const args: unknown[] = [];
-  if (opts.status) {
-    sql += " WHERE review_status = ?";
-    args.push(opts.status);
-  }
-  sql += " ORDER BY created_at DESC LIMIT ? OFFSET ?";
-  args.push(limit, offset);
-
-  const result = await execute(pool, { sql, args });
-  return {
-    proposals: result.rows as unknown as MarketProposalRow[],
-    limit,
-    offset,
-  };
-}
-
 /**
  * Fetch a single proposal by its proposal_id.
  */
@@ -1874,6 +1751,32 @@ export async function getProposal(proposalId: string): Promise<MarketProposalRow
     args: [proposalId],
   });
   return (result.rows[0] as unknown as MarketProposalRow) ?? null;
+}
+
+/**
+ * Query bounded unresolved proposals and return an operator backlog triage export
+ * grouped by age and blocking reason, with private source text and signing metadata omitted.
+ */
+export async function getProposalBacklogTriage(opts: {
+  limit?: number;
+  offset?: number;
+  now?: number;
+} = {}): Promise<ProposalBacklogTriageExport> {
+  const pool = await getDb();
+  let limit = typeof opts.limit === "number" && Number.isFinite(opts.limit) ? Math.trunc(opts.limit) : 50;
+  limit = Math.max(1, Math.min(200, limit));
+  let offset = typeof opts.offset === "number" && Number.isFinite(opts.offset) ? Math.trunc(opts.offset) : 0;
+  offset = Math.max(0, offset);
+
+  const sql = `SELECT * FROM market_proposals WHERE review_status IN ('queued', 'in_review') ORDER BY COALESCE(queued_at, created_at) ASC, created_at ASC LIMIT ? OFFSET ?`;
+  const result = await execute(pool, { sql, args: [limit, offset] });
+  const rows = result.rows as unknown as MarketProposalRow[];
+
+  return buildProposalBacklogTriage(rows, {
+    now: opts.now,
+    limit,
+    offset,
+  });
 }
 
 /** Link a published claim back to the proposal that produced it. */
@@ -2062,7 +1965,13 @@ export async function listProposalsForReview(opts: {
   status?: ReviewStatus | null;
   limit?: number;
   offset?: number;
-}): Promise<{ proposals: MarketProposalRow[]; limit: number; offset: number }> {
+} & ProposalExpiryOptions): Promise<{
+  proposals: Array<EnrichedProposalRow<MarketProposalRow & Record<string, unknown>>>;
+  limit: number;
+  offset: number;
+  evaluatedAtUtc: string;
+  policyRevision: string;
+}> {
   const pool = await getDb();
 
   const rawLimit = opts.limit;
@@ -2087,10 +1996,20 @@ export async function listProposalsForReview(opts: {
   }
 
   const result = await pool.query(sql, args);
+  const nowMs =
+    typeof opts.now === "number" && Number.isFinite(opts.now) ? Math.trunc(opts.now) : Date.now();
+  const policyRevision = resolveProposalExpiryPolicyRevision(
+    opts.policyRevision ?? process.env.PROPOSAL_EXPIRY_POLICY_REVISION,
+  );
+  const expiryOptions: ProposalExpiryOptions = { now: nowMs, reviewTtlMs: opts.reviewTtlMs, policyRevision };
   return {
-    proposals: (result.rows ?? []) as MarketProposalRow[],
+    proposals: ((result.rows ?? []) as Array<MarketProposalRow & Record<string, unknown>>).map((row) =>
+      enrichProposalWithExpiry(row, expiryOptions),
+    ),
     limit,
     offset,
+    evaluatedAtUtc: toCanonicalUtc(nowMs),
+    policyRevision,
   };
 }
 
@@ -2681,10 +2600,12 @@ export interface ReasoningFeedFilters {
   agentId?: string;
   stage?: string;
   limit?: number;
+  /** Keyset cursor: return only events strictly older than this (createdAt, eventId). */
+  before?: { createdAt: number; eventId: string };
 }
 
 /**
- * Chronological feed for one claim. Withheld and tombstoned events are excluded
+ * Feed for one claim, newest first (created_at DESC, event_id DESC). Withheld and tombstoned events are excluded
  * from the public read; they stay in the table as the audit trail.
  */
 export async function getReasoningFeed(filters: ReasoningFeedFilters): Promise<ReasoningEventRow[]> {
@@ -2703,12 +2624,16 @@ export async function getReasoningFeed(filters: ReasoningFeedFilters): Promise<R
     clauses.push("stage = ?");
     args.push(filters.stage);
   }
+  if (filters.before) {
+    clauses.push("(created_at < ? OR (created_at = ? AND event_id < ?))");
+    args.push(filters.before.createdAt, filters.before.createdAt, filters.before.eventId);
+  }
   const limit = typeof filters.limit === "number" && filters.limit > 0 ? Math.floor(filters.limit) : 200;
   args.push(limit);
   const result = await execute(pool, {
     sql: `SELECT * FROM agent_reasoning_events
       WHERE ${clauses.join(" AND ")}
-      ORDER BY created_at ASC, event_id ASC
+      ORDER BY created_at DESC, event_id DESC
       LIMIT ?`,
     args,
   });
@@ -3066,6 +2991,90 @@ function mapAgentRecords(
       revokedReason: row.revoked_reason == null ? undefined : getString(row.revoked_reason),
     };
   });
+}
+
+// ── Postgres-backed rate-limit store ──────────────────────────────────────────
+// Implements the same contract as the in-memory store in lib/api/rate-limit.ts.
+// The atomic INSERT ... ON CONFLICT ... RETURNING is what makes the count hold
+// across serverless instances: two concurrent requests for the same bucket
+// serialise on the row, so neither can read a stale count and both increment.
+
+/**
+ * Increment the bucket for (dimension, key, windowStart) and return the new
+ * count. `expiresAt` is epoch ms at which the row becomes garbage.
+ *
+ * The window is part of the primary key, so a request landing in a new window
+ * inserts a fresh row at count 1 rather than resetting the old one — a reset
+ * would race with a concurrent request still in the previous window.
+ */
+export async function consumeRateLimit(args: {
+  dimension: string;
+  key: string;
+  windowStart: number;
+  expiresAt: number;
+}): Promise<number> {
+  const pool = await getDb();
+  const result = await execute(pool, {
+    sql: `INSERT INTO rate_limit_buckets (dimension, bucket_key, window_start, count, expires_at)
+      VALUES (?, ?, ?, 1, ?)
+      ON CONFLICT(dimension, bucket_key, window_start) DO UPDATE SET
+        count = rate_limit_buckets.count + 1,
+        expires_at = GREATEST(rate_limit_buckets.expires_at, excluded.expires_at)
+      RETURNING count`,
+    args: [args.dimension, args.key, args.windowStart, args.expiresAt],
+  });
+  const row = result.rows[0];
+  return row ? getNumber((row as Record<string, unknown>).count) : 0;
+}
+
+/**
+ * Delete rate-limit rows whose window has closed.
+ *
+ * Safe to call at any time: a row with `expires_at <= now` belongs to a window
+ * that can no longer be presented, so deleting it cannot let a request through.
+ * Returns the number of rows deleted.
+ */
+export async function pruneExpiredRateLimits(now: number): Promise<number> {
+  const pool = await getDb();
+  const result = await pool.query(
+    "DELETE FROM rate_limit_buckets WHERE expires_at <= $1",
+    [now],
+  );
+  return result.rowCount ?? 0;
+}
+
+/**
+ * Postgres-backed `RateLimitStore`. Constructed by `lib/api/rate-limit.ts` when
+ * `RATE_LIMIT_STORE=postgres` is set; the caller is responsible for falling
+ * back to the in-memory store on any error thrown here.
+ */
+export function createPostgresRateLimitStore(): RateLimitStore {
+  // Fixed windows aligned to the window size, so every instance computes the
+  // same window_start for a given request time and shares one row.
+  const windowOf = (key: string, windowMs: number, now: number) => {
+    const windowStart = Math.floor(now / windowMs) * windowMs;
+    return { dimension: key.slice(0, key.indexOf(":")), key, windowStart, expiresAt: windowStart + windowMs };
+  };
+  return {
+    async peek(key, windowMs, now) {
+      const w = windowOf(key, windowMs, now);
+      const pool = await getDb();
+      const result = await execute(pool, {
+        sql: "SELECT count FROM rate_limit_buckets WHERE dimension = ? AND bucket_key = ? AND window_start = ?",
+        args: [w.dimension, w.key, w.windowStart],
+      });
+      const row = result.rows[0] as Record<string, unknown> | undefined;
+      return row ? { count: getNumber(row.count), windowStartedAt: w.windowStart } : null;
+    },
+    async increment(key, windowMs, now) {
+      const w = windowOf(key, windowMs, now);
+      const count = await consumeRateLimit(w);
+      return { count, windowStartedAt: w.windowStart };
+    },
+    async prune(now) {
+      return pruneExpiredRateLimits(now);
+    },
+  };
 }
 
 /** Registry listing for the agents page. Revoked agents are shown, not hidden. */

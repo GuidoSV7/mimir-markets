@@ -1,17 +1,16 @@
 import { Link } from "@/i18n/navigation";
 import { notFound } from "next/navigation";
 
-import { buildNavSeries } from "@/lib/baskets";
 import { BlueprintHeading } from "@/components/BlueprintGrid";
 import { Bps, SignedUsdc, StatBlock, TimeWindowTabs, TrackTag } from "@/components/agents/AgentStats";
 import { AgentAvatar, AgentAvatarStack } from "@/components/agents/AgentAvatar";
 import { PerformanceChart } from "@/components/charts/PerformanceChart";
 import { FollowBasket } from "@/components/baskets/FollowBasket";
-import { StaleIndexWarning } from "@/components/StaleIndexWarning";
 import { AddressChip } from "@/components/ui/AddressChip";
 import { isTimeWindow, type TimeWindow } from "@/lib/agents/performance";
 import { buildBasketView, findAnyBasketDefinition, findBasketDefinition } from "@/lib/server/basket-directory";
 import { unitsToUsdc } from "@/lib/usdc";
+import { navSeries } from "@/lib/baskets";
 
 export const dynamic = "force-dynamic";
 
@@ -43,17 +42,12 @@ export default async function BasketDetailPage({
   if (!basket) notFound();
 
   const decided = basket.wins + basket.losses;
-  const navSeries = buildNavSeries(basket.snapshots ?? [], basket.initialNavAtomic);
-  const chartPoints = navSeries.length >= 2 ? navSeries : [];
+  const chartPoints = navSeries(basket.snapshots, basket.initialNavAtomic);
 
   return (
     <div className="pb-12">
       <BlueprintHeading>{definition.name}</BlueprintHeading>
       <div className="mx-auto max-w-[1000px] px-4 pt-6 sm:px-6 lg:px-8">
-
-        <div className="mb-4">
-          <StaleIndexWarning />
-        </div>
 
         <header className="mb-6 flex flex-wrap items-start justify-between gap-4">
           <div className="min-w-0">
@@ -96,7 +90,7 @@ export default async function BasketDetailPage({
               value: unitsToUsdc(point.navAtomic),
             }))}
             baseline={unitsToUsdc(basket.initialNavAtomic)}
-            label={`${definition.name} NAV over ${chartPoints.length} point${chartPoints.length === 1 ? "" : "s"}`}
+            label={`${definition.name} NAV`}
             emptyMessage="No settled results in this window yet — the curve starts once members settle a market."
           />
         </section>

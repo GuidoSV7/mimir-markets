@@ -89,7 +89,7 @@ export function FollowBasket({
     if (!address) return void connect();
     if (!canSignMessages) {
       setError(
-        "This wallet cannot sign off-chain messages. Reconnect with Freughter, xBull or Hana to follow a basket.",
+        "This wallet cannot sign off-chain messages. Reconnect with Freighter, xBull or Hana to follow a basket.",
       );
       return;
     }
@@ -142,7 +142,7 @@ export function FollowBasket({
   }
 
   return (
-    <div className="border border-pv-ink/[0.12] g-pv-surface/40 p-4">
+    <div className="border border-pv-ink/[0.12] bg-pv-surface/40 p-4">
       <h3 className="font-mono text-[10px] uppercase tracking-wider text-pv-muted">Follow this basket</h3>
       <p className="mt-1 text-[12px] leading-relaxed text-pv-muted">
         Mirror its members from your own wallet, up to the amount you set per market.

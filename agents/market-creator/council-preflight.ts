@@ -164,7 +164,7 @@ export async function gatherCouncilPreflight(args: {
   /** The mode the creator intends, so the panel can disagree with it explicitly. */
   requestedMode?: SettlementMode;
 }): Promise<CouncilPreflightResult> {
-  const capUnits = usdcToUnits(args.capUsdc ?? 0.0005);
+  const capUnits = usdcToUnits(args.capUsdc ?? 0.005);
   const personas = selectedPersonas(args.personaCsv);
   const opinions: CouncilPreflightOpinion[] = [];
   let totalPaidUnits = 0n;

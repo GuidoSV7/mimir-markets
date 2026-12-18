@@ -1,7 +1,7 @@
 /**
  * Focused tests for #892 — basket composition revision on pending suggestions.
  */
-import { describe, expect, it } from "node:test";
+import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   compositionRevision,

@@ -1,11 +1,11 @@
-import type { VData } from "@/lib/contract";
+import type { VSData } from "@/lib/contract";
 import { CATEGORIES } from "@/lib/constants";
 import { computeClaimQuality } from "@/lib/claimQuality";
 import { assessUnderdog, compareByUpside, isChallengerUnderdog } from "@/lib/underdog";
 
 export type ExploreSort = "newest" | "highest" | "expiring" | "strength" | "upside";
 
-//** Valid values for `?sort=` and sort chips in Explore / Dashboard. */
+/** Valid values for `?sort=` and sort chips in Explore / Dashboard. */
 export const EXPLORE_SORT_OPTIONS: ExploreSort[] = [
   "newest",
   "highest",
@@ -15,10 +15,10 @@ export const EXPLORE_SORT_OPTIONS: ExploreSort[] = [
   "upside",
 ];
 
-//** Wallet participation filter for the live arena. Applied in ExploreClient (needs address). */
+/** Wallet participation filter for the live arena. Applied in ExploreClient (needs address). */
 export type ParticipationFilter = "all" | "joined" | "available";
 
-//** Explorer view mode: open markets, AI opportunities, or closed markets */
+/** Explorer view mode: open markets, AI opportunities, or closed markets */
 export type ExplorerView = "open" | "ai" | "closed";
 
 export interface ExploreFilterState {
@@ -47,7 +47,7 @@ export const DEFAULT_EXPLORE_FILTERS: ExploreFilterState = {
   view: "open",
 };
 
-//** Allowed values for `minStake` (URL `?min=`) and Explore sidebar chips */
+/** Allowed values for `minStake` (URL `?min=`) and Explore sidebar chips */
 export const MIN_STAKE_OPTIONS = [0, 2, 5, 10, 20] as const;
 
 const VALID_CATEGORY_IDS = new Set<string>(CATEGORIES.map((c) => c.id));
@@ -56,14 +56,14 @@ function isValidCategoryId(id: string): boolean {
   return VALID_CATEGORY_IDS.has(id);
 }
 
-//** Rounds to 2 decimals; 0 if not finite or negative. Defensive cap for URLs. */
+/** Rounds to 2 decimals; 0 if not finite or negative. Defensive cap for URLs. */
 export function normalizeExploreMinStake(n: number): number {
   if (!Number.isFinite(n) || n < 0) return 0;
   const rounded = Math.round(n * 100) / 100;
   return Math.min(rounded, 1_000_000);
 }
 
-//** Reads and validates query params (?cat=&min=&sort=&q=&view=). Invalid values → defaults. */
+/** Reads and validates query params (?cat=&min=&sort=&q=&view=). Invalid values → defaults. */
 export function parseExploreSearchParams(sp: URLSearchParams): ExploreFilterState {
   const catRaw = sp.get("cat") ?? "all";
   const cat =
@@ -104,7 +104,7 @@ export function parseExploreSearchParams(sp: URLSearchParams): ExploreFilterStat
   };
 }
 
-//** Serializes only deviations from defaults (clean URLs). */
+/** Serializes only deviations from defaults (clean URLs). */
 export function serializeExploreFilters(f: ExploreFilterState): string {
   const p = new URLSearchParams();
   if (f.cat !== "all") p.set("cat", f.cat);

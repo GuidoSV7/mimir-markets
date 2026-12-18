@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import {
-  copyGrantMessage, copyPermissionReviewDigest, copyPolicyHash, copyRevokeMessage,
+  copyGrantMessage, copyPermissionReviewDigest, copyPolicyHash, copyRevokeMessage, invalidateCopyPreviewsForPermission,
   validateCopyPermission, verifyCopyPermissionReviewDigest, worstCaseCopySpend,
   type CopyPermission,
 } from "@/lib/copy-trading";
@@ -86,7 +86,7 @@ function permissionStatusDetails(permission: CopyPermission, now: number): {
       retryable: false,
     };
   }
-  const expiresAt = permission.spendPermission.expiresAt;
+  const expiresAt = permission.expiresAt;
   if (typeof expiresAt === "number" && expiresAt <= now) {
     return {
       status: permission.status,
@@ -111,8 +111,8 @@ export async function POST(req: Request): Promise<Response> {
     return Response.json(gate.error.body, { status: gate.error.status, headers: gate.error.headers });
   }
 
-  type JsonPermission = OMIT<CopyPermission, "signedPolicyHash" | "spendPermission"> & {
-    spendPermission: OMIT<CopyPermission["spendPermission"], "allowanceAtomic"> & { allowanceAtomic: string | bigint };
+  type JsonPermission = Omit<CopyPermission, "signedPolicyHash" | "spendPermission"> & {
+    spendPermission: Omit<CopyPermission["spendPermission"], "allowanceAtomic"> & { allowanceAtomic: string | bigint };
   };
 
   const parsedBody = await readJsonBody<{
@@ -127,7 +127,7 @@ export async function POST(req: Request): Promise<Response> {
     return jsonResponse({ error: "permission and signature required" }, { status: 400 });
   }
 
-  let permission: OMIT<CopyPermission, "signedPolicyHash">;
+  let permission: Omit<CopyPermission, "signedPolicyHash">;
   try {
     permission = {
       ...body.permission,

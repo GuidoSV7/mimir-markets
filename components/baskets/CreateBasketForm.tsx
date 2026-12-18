@@ -91,7 +91,7 @@ function ExposureBars({
               </span>
             </div>
             <div
-              className="h-h-1.5 overflow-hidden bg-pv-ink/[0.08]"
+              className="h-1.5 overflow-hidden bg-pv-ink/[0.08]"
               role="presentation"
               aria-hidden="true"
             >

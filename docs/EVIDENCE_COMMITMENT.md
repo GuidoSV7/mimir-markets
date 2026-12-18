@@ -136,31 +136,6 @@ before comparison: any `0x` prefix is stripped and both sides are lowercased. Th
 matches the normalization applied by `verifyEvidenceCommitment` and ensures the
 comparison is correct regardless of which encoding path produced each value.
 
-## Proposal approval binding (market draft digest)
-
-Proposal approval is bound to an immutable canonical market draft digest so that
-execution cannot proceed against a draft whose approved fields have changed.
-
-The digest commits to the following approved draft fields:
-
-- `wording` (the market question text)
-- `source` (the resolution source commitment)
-- `stake` (integer USDC, no fractional units)
-- `deadline` (the market close timestamp)
-
-The digest is computed with the same canonical framing rules as the evidence
-commitment above (fixed key order, length-framed fields, SHA-256 bare lowercase
-hex). The review route records this digest at approval time.
-
-Execution (`POST` market creation after approval) recomputes the digest from the
-current draft and rejects the request if it does not equal the approved digest.
-Any change to `wording`, `source`, `stake` or `deadline` after approval therefore
-fails closed. Approval signatures continue to be verified through the signed
-request window in `lib/signed-window.ts`.
-
-Existing approved proposals recorded before this change have no digest and are
-rejected for execution until re-approved; no silent backfill is performed.
-
 ## Migration and rollback
 
 - Digests have a new meaning: the previous value was a hash over a plain string
@@ -180,5 +155,5 @@ rejected for execution until re-approved; no silent backfill is performed.
 - `ResearchCitationView` carries `capturedAt`, `capturedAtIso` (ISO 8601), `digestStatus` (`"verified" | "malformed" | "missing"`), and `sourceAvailability` (`"available" | "stale" | "unavailable" | "unverified"`), alongside `contentHash` (`64`-char SHA-256 hex digest with clipboard copy state) and `status` (`CitationRowStatus`).
 - **Source availability is strictly decoupled from claim truth value**: `"available"` and `"verified"` only indicate that a snapshot was fetched and its cryptographic digest is well-formed, never asserting that a market claim is true or how it resolves on-chain.
 - Both rendered rows and callers (`citationsFromContextPack`, `citationsFromResolutionSource`) retain backward-compatible fields (`capturedAt` remains optional on resolution cards).
-- **Ordering is canonical, not arrival order** (#936): rows sort by trust tier, then most recent `capturedAt` first (undated rows last), then `citationSourceIdentity` — the content digest when present, otherwise the normalized URL. Equal capture times therefore never fall back to the position a source happened to occupy when the asynchronous response resolved, and the duplicate collapse uses the same comparator. `compareCitations` and `citationSourceIdentity` are exported so callers can reproduce the order without re-implementing it.
 - **Results are bound to the market they were fetched for.** `BuildResearchCitationsOptions` (and so `ResearchSourceCitations`) accepts optional `currentScope` and `resultScope` (`CitationScope`: `{ marketId, revision? }`). When a result's scope differs from the selected market or source revision, the view is `cancelled` with no rows, so one market's evidence never renders under another market's header. Callers that pass neither keep the previous behavior. Fetching views use `createCitationFetchGuard()` from [`lib/research/citation-fetch-guard.ts`](../lib/research/citation-fetch-guard.ts): each `begin(scope)` aborts the previous request, and a superseded ticket's `isCurrent()` is false, so late responses are dropped. [`ReasoningFeed.tsx`](../components/vs/ReasoningFeed.tsx) uses both and hides the previous market's feed as soon as the selected market changes.
+- **Ordering is canonical, not arrival order** (#936): rows sort by trust tier, then most recent `capturedAt` first (undated rows last), then `citationSourceIdentity` — the content digest when present, otherwise the normalized URL. Equal capture times therefore never fall back to the position a source happened to occupy when the asynchronous response resolved, and the duplicate collapse uses the same comparator. `compareCitations` and `citationSourceIdentity` are exported so callers can reproduce the order without re-implementing it.

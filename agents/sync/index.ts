@@ -26,7 +26,7 @@ import path from "node:path";
 import { getMarketContractId, getStellarRpcUrl } from "../../lib/stellar";
 import { reportingPoll, runWorkerLoop } from "../../lib/ops/heartbeat";
 import { resolvePollJitterMs } from "../../lib/ops/poll-jitter";
-import { reconcileSettlements } from "../../lib/server/settlement-index";
+import { reconcileSettlements, type SettlementSyncResult } from "../../lib/server/settlement-index";
 import { reconcileVsIndex } from "../../lib/server/vs-index";
 import { reconcileAgentReputations } from "../../lib/agents/reputation";
 import {
@@ -188,6 +188,18 @@ async function poll(): Promise<void> {
       return;
     }
     throw err;
+  }
+
+  // Reputation is a projection over the settlements just reconciled. It is
+  // display-only, so a failure here must never redden the sync pass that keeps
+  // the market index fresh — the next poll recomputes from the same rows.
+  try {
+    const reputation = await reconcileAgentReputations();
+    console.log(
+      `[sync]    reputation: ${reputation.scanned} agent(s) scanned, ${reputation.updated} updated`,
+    );
+  } catch (err) {
+    console.warn("[sync] reputation reconcile failed (observational — will retry next poll):", err);
   }
 }
 

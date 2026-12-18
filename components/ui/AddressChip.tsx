@@ -128,9 +128,6 @@ export function AddressChip({
           ? <Check className="h-3 w-3 text-pv-emerald" aria-hidden />
           : <Copy className="h-3 w-3 opacity-60" aria-hidden />}
       </button>
-      <span role="status" aria-live="polite" className="sr-only">
-        {getAddressCopyFeedback(copyState, { label })}
-      </span>
 
       <a
         href={getExplorerAddressUrl(address)}

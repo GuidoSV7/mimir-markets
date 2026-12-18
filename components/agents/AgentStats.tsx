@@ -53,19 +53,25 @@ export function TimeWindowTabs({
 }) {
   return (
     <div className="flex items-center gap-1" role="group" aria-label="Time window">
-      {TIME_WINDOWS.map((window) => (
-        <Link
-          key={window}
-          href={window === "all" ? basePath : `${basePath}?window=${window}`}
-          aria-current={window === active ? "page" : undefined}
-          className={`border px-2.5 py-1 font-mono text-[11px] uppercase tracking-wider transition-colors ${window === active
-              ? "border-pv-emerald/45 bg-pv-emerald/[0.1] text-pv-text"
-              : "border-pv-ink/[0.12] text-pv-muted hover:border-pv-ink/[0.25] hover:text-pv-text"
-          }`}
-        >
-          {WINDOW_LABELS[window]}
-        </Link>
-      ))}
+      {TIME_WINDOWS.map((window) => {
+        const search = new URLSearchParams(params);
+        if (window !== "all") search.set("window", window);
+        const query = search.toString();
+        return (
+          <Link
+            key={window}
+            href={query ? `${basePath}?${query}` : basePath}
+            aria-current={window === active ? "page" : undefined}
+            className={`border px-2.5 py-1 font-mono text-[11px] uppercase tracking-wider transition-colors ${
+              window === active
+                ? "border-pv-emerald/45 bg-pv-emerald/[0.1] text-pv-text"
+                : "border-pv-ink/[0.12] text-pv-muted hover:border-pv-ink/[0.25] hover:text-pv-text"
+            }`}
+          >
+            {WINDOW_LABELS[window]}
+          </Link>
+        );
+      })}
     </div>
   );
 }

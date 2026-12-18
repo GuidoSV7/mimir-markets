@@ -36,6 +36,8 @@ function makeSuccess(overrides: Partial<FetchSuccess> = {}): FetchSuccess {
     body,
     contentHash,
     capturedAt: Date.now(),
+    servedAt: Date.now(),
+    acquisition: "fetched",
     bytes: Buffer.byteLength(body),
     fromCache: false,
     redirects: 1,

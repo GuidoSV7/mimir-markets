@@ -19,6 +19,8 @@ import { apiError } from "@/lib/api/errors";
 import { authorizeRequest } from "@/lib/api/policy";
 import { getAgentTradeRows, getSyncMeta } from "@/lib/db";
 import {
+  buildPortfolioPerformanceManifest,
+  resolvePerformanceState,
   parseTrustedLedger,
   type PortfolioPerformanceResponse,
 } from "@/lib/portfolio-performance";
@@ -50,7 +52,7 @@ function performanceFreshnessWindowMs(): number {
     : DEFAULT_SYNC_INTERVAL_MS;
 }
 
-/** What the endpoint costs: two read-index queries plus the P&L fold. */
+/** What the endpoint costs: three read-index queries plus the P&L fold. */
 export type PerformanceCalculator = (
   address: string,
 ) => Promise<PortfolioPerformanceResponse>;
@@ -71,6 +73,8 @@ export const readIndexPerformance: PerformanceCalculator = async (address) => {
     freshnessWindowMs: performanceFreshnessWindowMs(),
     source: "index",
   });
+  const points = cumulativePnlPoints(results);
+  const state = resolvePerformanceState(points, performance.settled);
 
   return {
     points,
@@ -81,6 +85,7 @@ export const readIndexPerformance: PerformanceCalculator = async (address) => {
       results,
       cache,
     }),
+    state,
     coverage: {
       lastTrustedLedger,
       missingIntervals: [],

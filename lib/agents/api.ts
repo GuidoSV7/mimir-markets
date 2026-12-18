@@ -36,7 +36,7 @@ export const AGENT_REGISTRY_FEATURE = "byoa_registry" as const;
  * them locally so the failure is clear and never reaches the wire.
  */
 export const AGENT_OWNER_SIGNED_ACTIONS: readonly AgentApiAction[] = [
-  "issueKey", "revokeKey", "rotateKey", "grantSpend",
+  "register", "revoke", "issueKey", "revokeKey", "rotateKey", "grantSpend", "revokeSpend",
 ];
 
 /** True when an action must be owner-signed. */
@@ -55,9 +55,6 @@ export interface SignedAgentRequest<T = unknown> {
   /** Base64 Ed25519 signature over {@link agentRequestMessage}, as SEP-43 returns it. */
   signature: string;
 }
-
-/** Retain the previously exported spelling for existing type consumers. */
-export type SignedAgentRequesT<T = unknown> = SignedAgentRequest<T>;
 
 /**
  * The incident switch that stops each agent action. Anything absent has none on
@@ -122,7 +119,7 @@ export function agentRequestMessage(request: Omit<SignedAgentRequest, "signature
  * `register` needs two proofs: the owner grants the record, and the operator
  * proves it controls the hot key it is about to be handed. They are separate
  * messages because they are separate claims — one signature must never satisfy
- * both — and the leading `Mimir …' line is the domain separation that keeps a
+ * both — and the leading `Mimir …` line is the domain separation that keeps a
  * proof harvested from another surface from verifying here.
  *
  * Exported so the published wire contract carries the exact bytes an operator has
@@ -131,7 +128,7 @@ export function agentRequestMessage(request: Omit<SignedAgentRequest, "signature
 export const AGENT_OPERATOR_PROOF_DOMAIN = "Mimir agent operator proof";
 
 export function operatorProofMessage(agentId: string, operatorWallet: string): string {
-  // NOT lowercased. A strdk is case-sensitive base32; folding the case names a
+  // NOT lowercased. A strkey is case-sensitive base32; folding the case names a
   // wallet that does not exist.
   return `${AGENT_OPERATOR_PROOF_DOMAIN}\nagent: ${agentId}\noperator: ${operatorWallet.trim()}`;
 }

@@ -20,7 +20,7 @@ import { getAgentApiKeyByHash, touchAgentApiKey } from "@/lib/db";
 import {
   checkApiKeyRecord, hashApiKey, parseApiKeyHeader,
 } from "./api-keys";
-import type { AgentApiAction } from "./api";
+import { AGENT_OWNER_SIGNED_ACTIONS, type AgentApiAction } from "./api";
 
 /**
  * Actions that establish or withdraw authority, so a bearer token is not enough.
@@ -32,9 +32,7 @@ import type { AgentApiAction } from "./api";
  * and scheduling an expiry on the old one is a privileged authority action that
  * must be initiated by the owner, not by whatever credential is being replaced.
  */
-export const OWNER_SIGNED_ACTIONS: readonly AgentApiAction[] = [
-  "register", "revoke", "issueKey", "revokeKey", "rotateKey", "grantSpend", "revokeSpend",
-];
+export const OWNER_SIGNED_ACTIONS: readonly AgentApiAction[] = AGENT_OWNER_SIGNED_ACTIONS;
 
 export function requiresOwnerSignature(action: AgentApiAction): boolean {
   return OWNER_SIGNED_ACTIONS.includes(action);

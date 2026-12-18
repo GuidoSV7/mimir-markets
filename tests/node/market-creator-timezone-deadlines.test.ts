@@ -297,7 +297,7 @@ test("buildCandidateSignature normalizes equivalent deadlines across timezones t
 
   assert.equal(sig1, sig2);
   assert.equal(sig2, sig3);
-  assert.match(sig1, /\|2026-05-01T16:00:00\.000Z$/);
+  assert.match(sig1, /\|2026-05-01T16:00:00\.000Z\|/); // followed by the source-snapshot segment
 });
 
 test("filterDuplicateCandidates eliminates duplicate markets across time zones while retaining sourceZone metadata", () => {

@@ -8,9 +8,9 @@ The `mimir-squad` contract exposes a bounded compatibility descriptor so off-cha
 
 - `schema_version`: the integer storage schema version (currently `1`).
 - `min_supported_version`: the lowest schema version the indexer must support (currently `1`).
-- `max_supported_version`: the highest schema version defined by this contract (currently `1`).
+- `usdc_decimals`: decimals of the atomic USDC unit storage amounts use (`7`).
 
-Indexers MUST verify that their required schema interpretation falls within `[min_supported_version, max_supported_version]` and MUST reject (fail closed on) any unsupported required schema interpretation. Soroban contract state remains authoritative; Postgres is only a read index.
+Indexers MUST verify that their required schema interpretation falls within `[min_supported_version, schema_version]` (`require_schema_version` enforces this on-chain) and MUST reject (fail closed on) any unsupported required schema interpretation. Soroban contract state remains authoritative; Postgres is only a read index.
 
 
 This document describes where squad pool state lives in the Soroban ledger for `mimir-squad` (`contracts-soroban/mimir-squad/src/storage.rs`), how long it persists, the TTL (Time-To-Live) bumping policies across storage classes, and operational risks concerning state archival for unclaimed deposits and parked payouts.

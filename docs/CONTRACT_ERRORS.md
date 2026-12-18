@@ -66,8 +66,10 @@ Client SDKs and UI applications can map these numeric error codes or their varia
 | 45 | `ParentClaimAlreadyRematched` | `mimir-market` | `create_claim` | A rematch claim has already been linked to this parent claim ID. | A parent claim can only have one rematch child; create an independent new claim instead. |
 | 46 | `BatchTooLarge` | `mimir-market` | `get_claims_batch`, `get_withdrawable_batch` | Batch query requested more than `MAX_BATCH_SIZE` (50) claim IDs or addresses in a single call. | Chunk batch requests into batches of 50 IDs or addresses or fewer. |
 | 47 | `ConservationViolation` | `mimir-market` | `create_claim`, `challenge_claim`, `resolve_claim`, `resolve_claim_versioned`, `cancel_claim`, `claim_challenger_payout` | State transition violated an accounting invariant (negative balances or liability > stake). | Invariant protection triggered to safeguard funds; audit state and report issue. |
-| 50 | `UnsupportedRoundingPolicyVersion` | `mimir-market` | `quote_payout_versioned`, `claim_payout_versioned` | Required payout rounding policy is not version 1. | Read the supported policy version and refresh the preview/client; no payout or state change occurs. See [Payout rounding policy](PAYOUT_ROUNDING_POLICY.md). |
-| 49 | `Paused` | `mimir-market` | `transfer_ownership` | The existing withdrawal pause guard refused ownership transfer. | Wait for the operator to clear the pause before changing ownership; funded withdrawal paths remain available. |
+| 48 | `StaleFeePolicyRevision` | `mimir-market` | `execute_fee_policy` | The approved fee-policy change was queued against a policy revision that is no longer the active revision, so it is stale and was rejected. The active policy and all balances are unchanged. | Re-queue the fee policy change with `queue_fee_policy` against the current revision and wait for the timelock to elapse again. |
+| 49 | `Paused` | `mimir-market` | paused operations | An ownership or governance action was refused while the market is paused. | Wait for the contract to be unpaused. |
+| 50 | `HistoryPageTooLarge` | `mimir-market` | `get_claim_history` | `limit` exceeded `MAX_HISTORY_PAGE_SIZE` (50). Refused before any storage is read. | Request at most 50 transitions per page (or pass `limit = 0` for the maximum) and follow `next_cursor`. See [`CLAIM_HISTORY.md`](CLAIM_HISTORY.md). |
+| 51 | `UnsupportedRoundingPolicyVersion` | `mimir-market` | `quote_payout_versioned`, `claim_payout_versioned` | Required payout rounding policy is not version 1. | Read the supported policy version and refresh the preview/client; no payout or state change occurs. See [Payout rounding policy](PAYOUT_ROUNDING_POLICY.md). |
 | 1 | `AlreadyInitialized` | `mimir-squad` | `initialize` | Squad pool was already initialized. | No action needed; initialization is one-time only. |
 | 2 | `NotInitialized` | `mimir-squad` | `deposit`, `withdraw_before_deadline`, `claim`, `claim_parked_payout`, `claim_fees`, `queue_oracle`, `execute_oracle`, `get_usdc`, `get_oracle`, `get_fee_recipient`, `get_escrow_balance` | Squad pool entry point called before `initialize`. | Call `initialize` with required USDC token, oracle, and fee recipient addresses before interacting. |
 | 3 | `ZeroAddress` | `mimir-squad` | `initialize`, `create_market` | Address argument was null or zero address. | Provide a valid, non-zero Stellar contract or account address. |
@@ -104,9 +106,14 @@ Client SDKs and UI applications can map these numeric error codes or their varia
 | 34 | `NoFeeRecipientQueued` | `mimir-squad` | `cancel_fee_recipient`, `execute_fee_recipient` | No fee-recipient rotation is queued. | Queue a recipient change before cancellation or execution. |
 | 35 | `UnsupportedManifestVersion` | `mimir-squad` | Settlement manifest validation | The requested settlement manifest version is unsupported. | Use the manifest version supported by the contract. |
 | 36 | `ManifestDigestMismatch` | `mimir-squad` | Settlement manifest validation | The supplied manifest digest does not match the bound market state. | Refresh the market snapshot and regenerate the manifest before submitting. |
+| 37 | `NoPosition` | `mimir-squad` | withdrawal classification | The depositor has no position in the pool. | Deposit first; there is nothing to withdraw. |
+| 38 | `InsufficientUnlocked` | `mimir-squad` | withdrawal classification | The requested amount exceeds the depositor's unlocked balance. | Request at most the unlocked balance. |
+| 39 | `IncompatibleState` | `mimir-squad` | withdrawal classification | The pool state (for example resolved or cancelled) does not permit withdrawals. | Use the claim or refund path for the pool's terminal state. |
+| 40 | `UnsupportedSchemaVersion` | `mimir-squad` | `require_schema_version` | The required storage schema version is outside the supported range. | Upgrade the indexer or read with a supported schema version (see `get_schema_descriptor`). |
+| 41 | `PageTooLarge` | `mimir-squad` | `get_entitlements_page` | `limit` exceeded `MAX_ENTITLEMENT_PAGE` (50). Refused before any entitlement is read. | Request at most 50 entitlements per page and follow the returned cursor. |
 
 Upstream reserves error **48** (`StaleClaimRevision`) for expected claim revision
 conflicts. Its guard and enum variant are not implemented in the current market
 sources; it is not an emitted error yet. Re-read and review the claim before
-resubmitting a mutation once that guard is implemented. Rounding-policy failures
-use **50**, keeping the upstream reservation available.
+resubmitting a mutation once that guard is implemented. New market errors use
+**49** and above, keeping the upstream reservation available.

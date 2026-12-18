@@ -1,7 +1,13 @@
 /**
  * Freshness window for owner-signed authorisations (copy-trading grants and
- * revocations, basket subscriptions) and effective proposal expiry resolution
- * for market-creator proposal review responses.
+ * revocations, basket subscriptions, and operator proposal review decisions)
+ * and effective proposal expiry resolution for market-creator proposal review
+ * responses.
+ *
+ * Proposal review decisions also support optimistic concurrency via an
+ * `expectedRevision`. When the proposal review in the database has advanced past
+ * the expected revision, the mutation is rejected with a typed `conflict` error,
+ * leaving the newer review decision unchanged.
  *
  * A signature over a message without a nonce or an expiry is a bearer token
  * that never dies: anyone who ever saw the request body can replay it. Every
@@ -23,6 +29,14 @@
 /** Longest an owner-signed authorisation may remain acceptable. */
 export const SIGNED_ACTION_MAX_TTL_MS = 5 * 60_000;
 
+/**
+ * Owner-signed proposal cancellations are scoped to the single proposal named
+ * in the signed message. Cancellation authority must never be derived from
+ * unrelated owner permissions (other proposals, delegated spending grants), so
+ * the window check is identical regardless of what else the owner controls.
+ */
+export const PROPOSAL_CANCEL_ACTION = "proposal.cancel" as const;
+
 /** Default review window lifetime for queued market proposals (24 hours). */
 export const DEFAULT_PROPOSAL_REVIEW_TTL_MS = 24 * 60 * 60 * 1_000;
 
@@ -34,60 +48,65 @@ export const PROPOSAL_EXPIRY_POLICY_REVISION = "proposal-expiry:v1";
 
 const NONCE_PATTERN = /^[A-Za-z0-9_-]{16,128}$/;
 
-/**
- * Canonical digest input for a market draft that an owner approves. Approval
- * is bound to these exact fields (wording, source commitment, stake, deadline);
- * any later change to one of them must invalidate the approval.
- */
-export interface MarketDraftCommitment {
-  wording: string;
-  sourceCommitment: string;
-  stake: number;
-  deadline: number;
+export interface SignedWindowOptions {
+  now?: number;
+  expectedRevision?: unknown;
+  currentRevision?: number;
 }
 
-/**
- * Deterministic JSON serialisation of the approved draft fields with sorted
- * keys, so equivalent drafts always produce the same canonical string.
- */
-export function canonicalMarketDraft(draft: MarketDraftCommitment): string {
-  return JSON.stringify({
-    deadline: draft.deadline,
-    sourceCommitment: draft.sourceCommitment,
-    stake: draft.stake,
-    wording: draft.wording,
-  });
-}
-
-/** Non-cryptographic FNV-1a digest hex of the canonical draft, for binding checks. */
-export function marketDraftDigest(draft: MarketDraftCommitment): string {
-  const input = canonicalMarketDraft(draft);
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < input.length; i++) {
-    hash ^= input.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193) >>> 0;
-  }
-  return hash.toString(16).padStart(8, "0");
-}
-
-/**
- * Returns true only when the draft currently matches the digest that was
- * approved. Any change to wording, source commitment, stake or deadline
- * yields a different digest and must reject execution.
- */
-export function isApprovedDraftCurrent(
-  draft: MarketDraftCommitment,
-  approvedDigest: string,
-): boolean {
-  return marketDraftDigest(draft) === approvedDigest;
-}
+export type RevisionValidationResult =
+  | { ok: true; expectedRevision?: number }
+  | {
+      ok: false;
+      code: "invalid_request" | "conflict";
+      message: string;
+      field: "expectedRevision";
+    };
 
 export type SignedWindowResult =
-  | { ok: true; nonce: string; expiresAt: number }
-  | { ok: false; code: "invalid_request" | "request_expired"; message: string; field: "nonce" | "expiresAt" };
+  | { ok: true; nonce: string; expiresAt: number; expectedRevision?: number }
+  | {
+      ok: false;
+      code: "invalid_request" | "request_expired" | "conflict";
+      message: string;
+      field: "nonce" | "expiresAt" | "expectedRevision";
+    };
 
 /**
- * Validate the nonce shape and that `expiresAt` is in (now, now + max TTL].
+ * Validate that an expected proposal review revision is a non-negative safe
+ * integer and not behind the current revision.
+ */
+export function validateReviewRevision(
+  rawExpectedRevision: unknown,
+  currentRevision?: number,
+): RevisionValidationResult {
+  if (rawExpectedRevision === undefined) {
+    return { ok: true };
+  }
+  const rev = typeof rawExpectedRevision === "number" ? rawExpectedRevision : Number.NaN;
+  if (!Number.isSafeInteger(rev) || rev < 0) {
+    return {
+      ok: false,
+      code: "invalid_request",
+      message: "expectedRevision must be a non-negative safe integer",
+      field: "expectedRevision",
+    };
+  }
+  if (typeof currentRevision === "number" && rev < currentRevision) {
+    return {
+      ok: false,
+      code: "conflict",
+      message: `proposal review revision is stale: expected revision ${rev} is behind current revision ${currentRevision}`,
+      field: "expectedRevision",
+    };
+  }
+  return { ok: true, expectedRevision: rev };
+}
+
+/**
+ * Validate the nonce shape, that `expiresAt` is in (now, now + max TTL], and
+ * optionally that `expectedRevision` is not stale.
+ *
  * Nonce whitespace is normalized for compatibility; timestamps must already be
  * safe-integer millisecond numbers. Arrays are refused rather than selecting a
  * value from a repeated parameter list.
@@ -98,6 +117,13 @@ export function validateSignedWindow(
   optionsOrNow: SignedWindowOptions | number = Date.now(),
   maybeCurrentRevision?: number,
 ): SignedWindowResult {
+  const options: SignedWindowOptions =
+    typeof optionsOrNow === "number"
+      ? { now: optionsOrNow, currentRevision: maybeCurrentRevision }
+      : optionsOrNow;
+  const now = options.now ?? Date.now();
+  const currentRevision = options.currentRevision ?? maybeCurrentRevision;
+
   if (Array.isArray(rawNonce)) {
     return { ok: false, code: "invalid_request", message: "nonce must be provided exactly once", field: "nonce" };
   }
@@ -277,7 +303,8 @@ export function resolveProposalExpiry(
       ? Math.trunc(options.now)
       : Date.now();
   const evaluatedAtUtc = toCanonicalUtc(nowMs);
-  const env = typeof process !== "undefined" && process.env ? process.env : {};
+  const env: Record<string, string | undefined> =
+    typeof process !== "undefined" && process.env ? process.env : {};
   const reviewTtlMs = resolveProposalReviewTtlMs(
     options.reviewTtlMs !== undefined ? options.reviewTtlMs : env.PROPOSAL_REVIEW_TTL_MS,
   );

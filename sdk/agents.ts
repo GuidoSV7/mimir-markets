@@ -29,17 +29,32 @@
  * holds its own seed; a wallet-backed agent passes the kit's `signMessage`
  * straight through.
  */
-import { agentRequestMessage, type AgentApiAction, type SignedAgentRequest } from "../lib/agents/api";
+import {
+  AGENT_API_ACTIONS,
+  agentRequestMessage,
+  isOwnerSignedAction,
+  type AgentApiAction,
+  type SignedAgentRequest,
+} from "../lib/agents/api";
 import { isApiRecoveryAction, type ApiRecoveryAction } from "../lib/api/schema";
+
+export { AGENT_API_ACTIONS };
 
 export interface MimirAgentSdkOptions {
   baseUrl: string;
-  agentId: string;
+  /** Required for signed requests; an API key already names its agent. */
+  agentId?: string;
   /**
    * Sign `message` with the agent's operator key and return the BASE64 Ed25519
    * signature — exactly what SEP-43 `signMessage` hands back.
    */
-  signMessage(message: string): Promise<string>;
+  signMessage?(message: string): Promise<string>;
+  /**
+   * Bearer API key from `issueKey`. When set, non-authority actions are sent as
+   * plain `{ body }` with `Authorization: Bearer`; owner-signed actions are
+   * refused locally and never reach the wire.
+   */
+  apiKey?: string;
   now?: () => number;
   nonce?: () => string;
   fetch?: typeof fetch;
@@ -55,6 +70,7 @@ export interface MimirAgentErrorOptions {
   recoveryAction?: ApiRecoveryAction;
   field?: string;
   traceId?: string;
+  requestId?: string;
 }
 
 export class MimirAgentError extends Error {
@@ -65,6 +81,7 @@ export class MimirAgentError extends Error {
   readonly recoveryAction?: ApiRecoveryAction;
   readonly field?: string;
   readonly traceId?: string;
+  readonly requestId?: string;
 
   constructor(
     messageOrOptions: string | MimirAgentErrorOptions,
@@ -79,6 +96,7 @@ export class MimirAgentError extends Error {
           recoveryAction: options?.recoveryAction,
           field: options?.field,
           traceId: options?.traceId,
+          requestId: options?.requestId,
           message: messageOrOptions,
         }
       : messageOrOptions;
@@ -92,9 +110,13 @@ export class MimirAgentError extends Error {
     this.recoveryAction = isApiRecoveryAction(opts.recoveryAction) ? opts.recoveryAction : undefined;
     this.field = opts.field;
     this.traceId = opts.traceId;
+    this.requestId = opts.requestId;
     Object.setPrototypeOf(this, new.target.prototype);
   }
 }
+
+/** Name used in the SDK guide; the same class. */
+export { MimirAgentError as MimirApiError };
 
 function getHeader(headers: unknown, name: string): string | null | undefined {
   if (!headers) return undefined;
@@ -151,6 +173,18 @@ export class MimirAgentClient {
     idempotencyKeyOrSignal: string | AbortSignal = crypto.randomUUID(),
     signal?: AbortSignal,
   ): Promise<TResult> {
+    const apiKey = this.options.apiKey;
+    if (apiKey && isOwnerSignedAction(action)) {
+      throw new MimirAgentError({
+        status: 403,
+        code: "forbidden",
+        retryable: false,
+        message: `${action} must be owner-signed and cannot be sent with an apiKey`,
+      });
+    }
+    if (!apiKey && (!this.options.signMessage || !this.options.agentId)) {
+      throw new Error("MimirAgentClient needs either apiKey, or agentId and signMessage");
+    }
     const idempotencyKey = typeof idempotencyKeyOrSignal === "string" ? idempotencyKeyOrSignal : crypto.randomUUID();
     const requestSignal = typeof idempotencyKeyOrSignal === "object" && idempotencyKeyOrSignal instanceof AbortSignal
       ? idempotencyKeyOrSignal
@@ -162,25 +196,36 @@ export class MimirAgentClient {
     }, timeoutMs);
     const transport = this.options.fetch ?? fetch;
     const combinedSignal = requestSignal ? combineSignals([requestSignal, timeoutController.signal]) : timeoutController.signal;
-    const unsigned = {
-      version: "v1" as const,
-      agentId: this.options.agentId,
-      action,
-      idempotencyKey,
-      nonce: this.options.nonce?.() ?? crypto.randomUUID(),
-      signedAt: this.options.now?.() ?? Date.now(),
-      body,
-    };
-    const request: SignedAgentRequest<TBody> = {
-      ...unsigned,
-      signature: await this.options.signMessage(agentRequestMessage(unsigned)),
-    };
+    let payloadBody: unknown;
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (apiKey) {
+      headers.authorization = `Bearer ${apiKey}`;
+      payloadBody = { body };
+    } else {
+      const unsigned = {
+        version: "v1" as const,
+        agentId: this.options.agentId as string,
+        action,
+        idempotencyKey,
+        nonce: this.options.nonce?.() ?? crypto.randomUUID(),
+        signedAt: this.options.now?.() ?? Date.now(),
+        body,
+      };
+      const request: SignedAgentRequest<TBody> = {
+        ...unsigned,
+        signature: await this.options.signMessage!(agentRequestMessage(unsigned)),
+      };
+      payloadBody = request;
+    }
 
     try {
+      // The caller may abort while the request is being signed; a fetch started on an
+      // already-aborted signal never sees an abort event.
+      combinedSignal.throwIfAborted();
       const response = await transport(`${this.options.baseUrl.replace(/\/$/, "")}/api/agents/v1/${action}`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(request),
+        headers,
+        body: JSON.stringify(payloadBody),
         signal: combinedSignal,
       });
 
@@ -214,6 +259,7 @@ export class MimirAgentClient {
           : status === 429 || status === 408 || status >= 500;
 
         const field = typeof errorObj?.field === "string" ? errorObj.field : undefined;
+        const requestId = typeof errorObj?.requestId === "string" ? errorObj.requestId : undefined;
         const traceId = typeof errorObj?.trace_id === "string"
           ? errorObj.trace_id
           : getHeader(response.headers, "x-mimir-trace-id") ?? undefined;
@@ -230,6 +276,7 @@ export class MimirAgentClient {
           recoveryAction,
           field,
           traceId,
+          requestId,
           message,
         });
       }
@@ -259,6 +306,13 @@ export class MimirAgentClient {
   listPositions = () => this.request("listPositions", {});
   listEarnings = () => this.request("listEarnings", {});
   revoke = (body: { reason: string }, key?: string) => this.request("revoke", body, key);
+  issueKey = (body: unknown, key?: string) => this.request("issueKey", body, key);
+  listKeys = () => this.request("listKeys", {});
+  revokeKey = (body: unknown, key?: string) => this.request("revokeKey", body, key);
+  rotateKey = (body: unknown, key?: string) => this.request("rotateKey", body, key);
+  grantSpend = (body: unknown, key?: string) => this.request("grantSpend", body, key);
+  revokeSpend = (body: unknown, key?: string) => this.request("revokeSpend", body, key);
+  spendStatus = () => this.request("spendStatus", {});
 }
 
 /**

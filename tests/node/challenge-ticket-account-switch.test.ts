@@ -9,14 +9,25 @@
  */
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { NextIntlClientProvider } from "next-intl";
 
 import CreateChallengeTicket from "../../components/vs/CreateChallengeTicket";
 
+const EN_MESSAGES = JSON.parse(
+  readFileSync(path.resolve(process.cwd(), "messages/en.json"), "utf8"),
+) as Record<string, unknown>;
+
 function render(accountChanged: boolean, walletAddress: string | null = "GB5DLP3MNPUXXJ6P67XGD3OV3ZVIMZN3NZDLVDIYQN6JSC2M7QMMBL4E") {
   return renderToStaticMarkup(
-    React.createElement(CreateChallengeTicket, {
+    React.createElement(NextIntlClientProvider, {
+      locale: "en",
+      timeZone: "UTC",
+      messages: EN_MESSAGES,
+      children: React.createElement(CreateChallengeTicket, {
       draftId: "draft-1",
       marketTypeLabel: "Binary",
       oddsModeLabel: "Fixed",
@@ -26,6 +37,7 @@ function render(accountChanged: boolean, walletAddress: string | null = "GB5DLP3
       stakeAmount: 10,
       walletAddress,
       accountChanged,
+    }),
     }),
   );
 }

@@ -53,7 +53,7 @@ const DEFAULT_STAKE_USDC     = 2;
 const parsedConfig = parseCouncilConfig(process.env);
 if (!parsedConfig.ok) {
   throw new Error(
-    `Invalid council configuration:\n${parsedConfig.errors.map((e) => `  - ${e}`).join("\n")}`,
+    `Invalid council configuration:\n${parsedConfig.errors.map((e: string) => `  - ${e}`).join("\n")}`,
   );
 }
 const throttleLlm = createThrottle(parsedConfig.config.llmThrottleMs);

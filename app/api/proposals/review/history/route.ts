@@ -10,6 +10,8 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { apiError } from "@/lib/api/errors";
+import { clientIpFrom } from "@/lib/api/origin";
+import { authorizeRequest } from "@/lib/api/policy";
 import { isDbConfigured, listProposalReviewHistory } from "@/lib/db";
 import {
   isProposalReviewDecision,
@@ -42,6 +44,14 @@ function parseIntParam(raw: string | null): number | undefined {
 }
 
 export async function GET(request: NextRequest): Promise<NextResponse> {
+  const gate = await authorizeRequest("public_read", {
+    route: "/api/proposals/review/history",
+    ip: clientIpFrom(request.headers),
+  });
+  if (!gate.allowed && gate.error) {
+    return NextResponse.json(gate.error.body, { status: gate.error.status, headers: gate.error.headers });
+  }
+
   if (!isDbConfigured()) {
     return errorResponse("Database not configured", 503);
   }

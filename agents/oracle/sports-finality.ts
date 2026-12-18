@@ -11,22 +11,39 @@
  * past `SPORTS_SETTLE_GRACE_SECS` past the deadline, at which point a data
  * outage must not lock funds forever.
  *
- * Evidence acquisition failures are reported as bounded codes so decision
- * journals can record why evidence was unusable. Dependency failures never
- * produce a settled verdict: they defer (skip-and-retry) unless the grace
- * window has elapsed.
- *
  * Settlement intents: before a settlement transaction is signed, the oracle
  * persists a durable intent binding the canonical verdict and evidence digest
  * to an attempt. On restart, an uncertain (unacknowledged) submission must be
  * reconciled against that intent before any new settlement action is produced,
  * so a crash between signing and recording can never produce a duplicate or
  * contradictory verdict.
+ *
+ * Evidence manifest: `buildSportsEvidenceManifest` produces a bounded,
+ * auditable record of the evidence items considered for a finality decision
+ * (source reference, capture time, content digest). Raw response bodies and
+ * any credential-bearing fields are deliberately excluded.
+ *
+ * Evidence acquisition failures are reported as bounded codes so decision
+ * journals can record why evidence was unusable. Dependency failures never
+ * produce a settled verdict: they defer (skip-and-retry) unless the grace
+ * window has elapsed.
  */
 
 import { createHash } from "node:crypto"
+export const SPORTS_FINALITY_POLICY_ID = "sports-finality";
+export const SPORTS_FINALITY_BASE_VERSION = "v1";
+export const SPORTS_SETTLE_GRACE_HOURS_DEFAULT = 12;
 
-export const SPORTS_SETTLE_GRACE_HOURS_DEFAULT = 12
+/**
+ * Resolve effective grace hours from environment or explicit configuration,
+ * enforcing minimum of 1 hour.
+ */
+export function getSportsSettleGraceHours(envVal?: string | number): number {
+  const raw = envVal ?? process.env.SPORTS_SETTLE_GRACE_HOURS ?? SPORTS_SETTLE_GRACE_HOURS_DEFAULT;
+  const num = Number(raw);
+  return Number.isFinite(num) && num > 0 ? Math.max(1, Math.floor(num)) : SPORTS_SETTLE_GRACE_HOURS_DEFAULT;
+}
+
 
 /** Maximum number of evidence items retained in a manifest. */
 export const SPORTS_EVIDENCE_MANIFEST_MAX_ITEMS = 20
@@ -41,7 +58,15 @@ export function sportsGraceSecs(
 }
 
 /** Grace window in seconds, honoring SPORTS_SETTLE_GRACE_HOURS (default 12h). */
-export const SPORTS_SETTLE_GRACE_SECS = sportsGraceSecs()
+export const SPORTS_SETTLE_GRACE_SECS = sportsGraceSecs();
+
+/**
+ * Bounded oracle retry budget per unresolved claim. Evidence acquisition
+ * retries are counted separately from transaction reconciliation so a flaky
+ * evidence source cannot exhaust the settlement retry budget (and vice versa).
+ */
+export const ORACLE_EVIDENCE_RETRY_BUDGET_DEFAULT = 3
+export const ORACLE_SETTLEMENT_RETRY_BUDGET_DEFAULT = 3
 
 /** Claim fields the check needs. */
 export interface SportsClaim {
@@ -179,12 +204,27 @@ export function clearRecordedSportsFinalityDecisions(): void {
   recordedDecisions.length = 0;
 }
 
-const NOT_FINAL_MARKERS = /\bpostponed\b|\bdelayed\b|\bsuspended\b|\bupcoming\b|\bscheduled\b|\btbd\b/i;
-const FINAL_MARKERS = /\bfinal\s*score\b|\bfinal\b|full.?time|\bft\b/i;
-const LIVE_MARKERS = /\blive\b|\bin progress\b|\bquarter\b|\bhalftime\b|half.?time|\bminute\b/i;
+const NOT_FINAL_MARKERS = /\bpostponed\b|\bdelayed\b|\bsuspended\b|\bupcoming\b|\bscheduled\b|\btbd\b/i
+const FINAL_MARKERS = /\bfinal\s*score\b|\bfinal\b|full.?time|\bft\b/i
+const LIVE_MARKERS = /\blive\b|\bin progress\b|\bquarter\b|\bhalftime\b|half.?time|\bminute\b/i
+
+/**
+ * Classify evidence text into a coarse finality state for operator reporting.
+ * Mirrors `eventLooksFinal` so the report and the settle decision never disagree.
+ */
+export type EvidenceFinalityState = 'final' | 'not_final' | 'unknown'
+
+export function classifyEvidenceFinality(text: string): EvidenceFinalityState {
+  if (text.trim().length === 0) return 'unknown'
+  if (NOT_FINAL_MARKERS.test(text)) return 'not_final'
+  if (FINAL_MARKERS.test(text)) return 'final'
+  if (LIVE_MARKERS.test(text)) return 'not_final'
+  return 'unknown'
+}
 
 function evaluateEvidenceText(text: string): { final: boolean; reason: SportsFinalityReason } {
-  if (text.trim().length === 0) {
+  // Missing evidence (a failed fetch) defers like empty text instead of throwing.
+  if (typeof text !== "string" || text.trim().length === 0) {
     return { final: false, reason: "empty_evidence" };
   }
   if (NOT_FINAL_MARKERS.test(text)) {
@@ -197,6 +237,80 @@ function evaluateEvidenceText(text: string): { final: boolean; reason: SportsFin
     return { final: false, reason: "in_progress" };
   }
   return { final: false, reason: "unrecognized" };
+}
+
+/** Why a claim is still unresolved after exhausting its retry budget. */
+export type RetryBudgetExhaustedReason = "evidence" | "settlement"
+
+/** Per-claim retry counters, kept separate for evidence vs. settlement. */
+export interface ClaimRetryBudget {
+  claimId: string
+  evidenceAttempts: number
+  settlementAttempts: number
+  evidenceBudget: number
+  settlementBudget: number
+}
+
+/** Outcome of consuming one retry from a claim's budget. */
+export type RetryBudgetDecision =
+  | { allowed: true; budget: ClaimRetryBudget }
+  | { allowed: false; reason: RetryBudgetExhaustedReason; budget: ClaimRetryBudget }
+
+/** Create a fresh retry budget for a claim, honoring optional overrides. */
+export function createClaimRetryBudget(
+  claimId: string,
+  opts: { evidenceBudget?: number; settlementBudget?: number } = {},
+): ClaimRetryBudget {
+  return {
+    claimId,
+    evidenceAttempts: 0,
+    settlementAttempts: 0,
+    evidenceBudget: Math.max(0, opts.evidenceBudget ?? ORACLE_EVIDENCE_RETRY_BUDGET_DEFAULT),
+    settlementBudget: Math.max(0, opts.settlementBudget ?? ORACLE_SETTLEMENT_RETRY_BUDGET_DEFAULT),
+  }
+}
+
+/**
+ * Consume one retry from the given budget. Evidence acquisition and
+ * transaction reconciliation draw from independent counters, so a claim that
+ * keeps failing to fetch evidence does not block settlement retries and a
+ * claim stuck in reconciliation does not block evidence retries.
+ */
+export function consumeRetry(
+  budget: ClaimRetryBudget,
+  kind: RetryBudgetExhaustedReason,
+): RetryBudgetDecision {
+  if (kind === "evidence") {
+    if (budget.evidenceAttempts >= budget.evidenceBudget) {
+      return { allowed: false, reason: "evidence", budget }
+    }
+    return { allowed: true, budget: { ...budget, evidenceAttempts: budget.evidenceAttempts + 1 } }
+  }
+  if (budget.settlementAttempts >= budget.settlementBudget) {
+    return { allowed: false, reason: "settlement", budget }
+  }
+  return { allowed: true, budget: { ...budget, settlementAttempts: budget.settlementAttempts + 1 } }
+}
+
+/**
+ * True when the claim has exhausted either budget and should be skipped for
+ * the remainder of the worker cycle, so one failing claim cannot monopolize it.
+ */
+export function isRetryBudgetExhausted(budget: ClaimRetryBudget): boolean {
+  return (
+    budget.evidenceAttempts >= budget.evidenceBudget &&
+    budget.settlementAttempts >= budget.settlementBudget
+  )
+}
+
+/** One raw evidence item as fetched by a source adapter. */
+export interface SportsEvidenceInput {
+  /** Source identifier or URL; may carry credentials and is sanitised. */
+  sourceRef: string
+  /** Capture time, epoch seconds. */
+  capturedAt: number
+  /** Raw response body. Never retained in the manifest. */
+  body: string
 }
 
 /**
@@ -293,29 +407,6 @@ export function revisionChanged(
   return false
 }
 
-/** Structured evidence snapshot as fetched by the oracle. */
-export interface SportsEvidence {
-  /** Raw evidence text, if the fetch succeeded. */
-  text?: string
-  /** Epoch seconds at which the evidence was produced, if known. */
-  observedAt?: number
-  /** Evidence sport/feed identifier, if known. */
-  feed?: string
-  /** Set when acquisition itself failed (transport error, timeout, etc.). */
-  fetchError?: boolean
-}
-
-export interface FinalityDecision {
-  final: boolean
-  /** Present whenever evidence was unusable; absent when evidence was read. */
-  failureClass?: EvidenceFailureClass
-  /** Short, bounded reason suitable for journals. */
-  reason: string
-}
-
-/** Maximum age (seconds) of evidence before it is considered stale. */
-export const SPORTS_EVIDENCE_MAX_AGE_SECS = 6 * 3600
-
 /**
  * True when the oracle should treat the sports event as final and settle.
  *
@@ -328,199 +419,11 @@ export function isSportsEventFinal(
   claim: SportsClaim,
   evidenceText: string,
   now: number,
-  graceSecs: number = SPORTS_SETTLE_GRACE_SECS,
+  options?: SportsFinalityOptions | number,
 ): boolean {
-  const pastGrace = now > claim.deadline + graceSecs
-  if (pastGrace) return true
-  return eventLooksFinal(evidenceText)
-}
-
-/**
- * Evaluate finality from structured evidence, classifying acquisition failures.
- * Dependency failures defer rather than settle, except past the grace window.
- */
-export function evaluateSportsFinality(
-  claim: SportsClaim,
-  evidence: SportsEvidence,
-  now: number,
-): FinalityDecision {
-  const pastGrace = now > claim.deadline + SPORTS_SETTLE_GRACE_SECS
-
-  if (evidence.fetchError) {
-    return {
-      final: pastGrace,
-      failureClass: 'unavailable',
-      reason: pastGrace ? 'unavailable-past-grace' : 'unavailable-defer',
-    }
-  }
-  if (evidence.text === undefined || evidence.text === null) {
-    return {
-      final: pastGrace,
-      failureClass: 'malformed',
-      reason: pastGrace ? 'malformed-past-grace' : 'malformed-defer',
-    }
-  }
-  if (evidence.observedAt !== undefined && now - evidence.observedAt > SPORTS_EVIDENCE_MAX_AGE_SECS) {
-    return {
-      final: pastGrace,
-      failureClass: 'stale',
-      reason: pastGrace ? 'stale-past-grace' : 'stale-defer',
-    }
-  }
-  if (evidence.feed !== undefined && !SUPPORTED_FEEDS.has(evidence.feed)) {
-    return {
-      final: pastGrace,
-      failureClass: 'unsupported',
-      reason: pastGrace ? 'unsupported-past-grace' : 'unsupported-defer',
-    }
-  }
-
-  const final = isSportsEventFinal(claim, evidence.text, now)
-  return { final, reason: final ? 'evidence-final' : 'evidence-not-final' }
-}
-
-/** Feeds whose text format the heuristics understand. */
-const SUPPORTED_FEEDS: ReadonlySet<string> = new Set(['scores', 'sports-results'])
-
-const NOT_FINAL_MARKERS = /\bpostponed\b|\bdelayed\b|\bsuspended\b|\bupcoming\b|\bscheduled\b|\btbd\b/i
-const FINAL_MARKERS = /\bfinal\s*score\b|\bfinal\b|full.?time|\bft\b/i
-const LIVE_MARKERS = /\blive\b|\bin progress\b|\bquarter\b|\bhalftime\b|half.?time|\bminute\b/i
-
-/**
- * Classify evidence text into a coarse finality state for operator reporting.
- * Mirrors `eventLooksFinal` so the report and the settle decision never disagree.
- */
-export type EvidenceFinalityState = 'final' | 'not_final' | 'unknown'
-
-export function classifyEvidenceFinality(text: string): EvidenceFinalityState {
-  if (text.trim().length === 0) return 'unknown'
-  if (NOT_FINAL_MARKERS.test(text)) return 'not_final'
-  if (FINAL_MARKERS.test(text)) return 'final'
-  if (LIVE_MARKERS.test(text)) return 'not_final'
-  return 'unknown'
-}
-
-/** Heuristic read of the evidence text: is the event conclusively over? */
-function eventLooksFinal(text: string): boolean {
-  return classifyEvidenceFinality(text) === 'final'
-}
-
-/** Why a claim is still unresolved after exhausting its retry budget. */
-export type RetryBudgetExhaustedReason = "evidence" | "settlement"
-
-/** Per-claim retry counters, kept separate for evidence vs. settlement. */
-export interface ClaimRetryBudget {
-  claimId: string
-  evidenceAttempts: number
-  settlementAttempts: number
-  evidenceBudget: number
-  settlementBudget: number
-}
-
-/** Outcome of consuming one retry from a claim's budget. */
-export type RetryBudgetDecision =
-  | { allowed: true; budget: ClaimRetryBudget }
-  | { allowed: false; reason: RetryBudgetExhaustedReason; budget: ClaimRetryBudget }
-
-/** Create a fresh retry budget for a claim, honoring optional overrides. */
-export function createClaimRetryBudget(
-  claimId: string,
-  opts: { evidenceBudget?: number; settlementBudget?: number } = {},
-): ClaimRetryBudget {
-  return {
-    claimId,
-    evidenceAttempts: 0,
-    settlementAttempts: 0,
-    evidenceBudget: Math.max(0, opts.evidenceBudget ?? ORACLE_EVIDENCE_RETRY_BUDGET_DEFAULT),
-    settlementBudget: Math.max(0, opts.settlementBudget ?? ORACLE_SETTLEMENT_RETRY_BUDGET_DEFAULT),
-  }
-}
-
-/**
- * Consume one retry from the given budget. Evidence acquisition and
- * transaction reconciliation draw from independent counters, so a claim that
- * keeps failing to fetch evidence does not block settlement retries and a
- * claim stuck in reconciliation does not block evidence retries.
- */
-export function consumeRetry(
-  budget: ClaimRetryBudget,
-  kind: RetryBudgetExhaustedReason,
-): RetryBudgetDecision {
-  if (kind === "evidence") {
-    if (budget.evidenceAttempts >= budget.evidenceBudget) {
-      return { allowed: false, reason: "evidence", budget }
-    }
-    return { allowed: true, budget: { ...budget, evidenceAttempts: budget.evidenceAttempts + 1 } }
-  }
-  if (budget.settlementAttempts >= budget.settlementBudget) {
-    return { allowed: false, reason: "settlement", budget }
-  }
-  return { allowed: true, budget: { ...budget, settlementAttempts: budget.settlementAttempts + 1 } }
-}
-
-/**
- * True when the claim has exhausted either budget and should be skipped for
- * the remainder of the worker cycle, so one failing claim cannot monopolize it.
- */
-export function isRetryBudgetExhausted(budget: ClaimRetryBudget): boolean {
-  return (
-    budget.evidenceAttempts >= budget.evidenceBudget &&
-    budget.settlementAttempts >= budget.settlementBudget
-  )
-}
-
-/** One raw evidence item as fetched by a source adapter. */
-export interface SportsEvidenceInput {
-  /** Source identifier or URL; may carry credentials and is sanitised. */
-  sourceRef: string
-  /** Capture time, epoch seconds. */
-  capturedAt: number
-  /** Raw response body. Never retained in the manifest. */
-  body: string
-}
-
-/** A single bounded, auditable manifest entry. */
-export interface SportsEvidenceManifestItem {
-  sourceRef: string
-  capturedAt: number
-  /** Hex SHA-256 of the raw body; the body itself is not stored. */
-  digest: string
-}
-
-/** Bounded evidence manifest for a finality decision. */
-export interface SportsEvidenceManifest {
-  items: SportsEvidenceManifestItem[]
-  /** Count of evidence inputs dropped due to the item cap. */
-  truncated: number
-}
-
-/**
- * Strip userinfo (user:pass@) and query-string secrets from a source reference,
- * then clamp it to the maximum retained length.
- */
-export function sanitizeSourceRef(ref: string): string {
-  let out = ref.trim()
-  out = out.replace(/^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/@\s]+@/, '$1')
-  out = out.replace(/([?&])(api[_-]?key|token|secret|password|access[_-]?token|auth)=[^&\s]*/gi, '$1$2=REDACTED')
-  if (out.length > SPORTS_EVIDENCE_SOURCE_REF_MAX_LEN) {
-    out = out.slice(0, SPORTS_EVIDENCE_SOURCE_REF_MAX_LEN)
-  }
-  return out
-}
-
-/**
- * Build a bounded evidence manifest. Records source reference, capture time and
- * a content digest per item; never includes raw bodies or credentials. Items
- * beyond `SPORTS_EVIDENCE_MANIFEST_MAX_ITEMS` are counted in `truncated`.
- */
-export function buildSportsEvidenceManifest(inputs: SportsEvidenceInput[]): SportsEvidenceManifest {
-  const kept = inputs.slice(0, SPORTS_EVIDENCE_MANIFEST_MAX_ITEMS)
-  const items: SportsEvidenceManifestItem[] = kept.map((e) => ({
-    sourceRef: sanitizeSourceRef(e.sourceRef),
-    capturedAt: e.capturedAt,
-    digest: createHash('sha256').update(e.body, 'utf8').digest('hex'),
-  }))
-  return { items, truncated: Math.max(0, inputs.length - kept.length) }
+  // A number is a grace window in seconds (policy comparison passes candidate windows).
+  const resolved = typeof options === "number" ? { graceHours: options / 3600 } : options;
+  return evaluateSportsFinality(claim, evidenceText, now, resolved).final;
 }
 
 // ---------------------------------------------------------------------------
@@ -655,4 +558,125 @@ export async function markOutcome(
   const updated: SettlementIntent = { ...intent, status: outcome, updatedAt: now }
   await store.save(updated)
   return updated
+}
+
+/** One raw evidence item as fetched by a source adapter. */
+export interface SportsEvidenceInput {
+  /** Source identifier or URL; may carry credentials and is sanitised. */
+  sourceRef: string
+  /** Capture time, epoch seconds. */
+  capturedAt: number
+  /** Raw response body. Never retained in the manifest. */
+  body: string
+}
+
+/** A single bounded, auditable manifest entry. */
+export interface SportsEvidenceManifestItem {
+  sourceRef: string
+  capturedAt: number
+  /** Hex SHA-256 of the raw body; the body itself is not stored. */
+  digest: string
+}
+
+/** Bounded evidence manifest for a finality decision. */
+export interface SportsEvidenceManifest {
+  items: SportsEvidenceManifestItem[]
+  /** Count of evidence inputs dropped due to the item cap. */
+  truncated: number
+}
+
+/**
+ * Strip userinfo (user:pass@) and query-string secrets from a source reference,
+ * then clamp it to the maximum retained length.
+ */
+export function sanitizeSourceRef(ref: string): string {
+  let out = ref.trim()
+  out = out.replace(/^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/@\s]+@/, '$1')
+  out = out.replace(/([?&])(api[_-]?key|token|secret|password|access[_-]?token|auth)=[^&\s]*/gi, '$1$2=REDACTED')
+  if (out.length > SPORTS_EVIDENCE_SOURCE_REF_MAX_LEN) {
+    out = out.slice(0, SPORTS_EVIDENCE_SOURCE_REF_MAX_LEN)
+  }
+  return out
+}
+
+/**
+ * Build a bounded evidence manifest. Records source reference, capture time and
+ * a content digest per item; never includes raw bodies or credentials. Items
+ * beyond `SPORTS_EVIDENCE_MANIFEST_MAX_ITEMS` are counted in `truncated`.
+ */
+export function buildSportsEvidenceManifest(inputs: SportsEvidenceInput[]): SportsEvidenceManifest {
+  const kept = inputs.slice(0, SPORTS_EVIDENCE_MANIFEST_MAX_ITEMS)
+  const items: SportsEvidenceManifestItem[] = kept.map((e) => ({
+    sourceRef: sanitizeSourceRef(e.sourceRef),
+    capturedAt: e.capturedAt,
+    digest: createHash('sha256').update(e.body, 'utf8').digest('hex'),
+  }))
+  return { items, truncated: Math.max(0, inputs.length - kept.length) }
+}
+
+// ---------------------------------------------------------------------------
+// Evidence acquisition failure classes
+// ---------------------------------------------------------------------------
+
+/** Bounded evidence failure classes recorded in decision journals. */
+export type EvidenceFailureClass = 'unavailable' | 'stale' | 'malformed' | 'unsupported'
+
+export const EVIDENCE_FAILURE_CLASSES: readonly EvidenceFailureClass[] = [
+  'unavailable',
+  'stale',
+  'malformed',
+  'unsupported',
+]
+
+/** Structured evidence snapshot as fetched by the oracle. */
+export interface SportsEvidence {
+  /** Raw evidence text, if the fetch succeeded. */
+  text?: string
+  /** Epoch seconds at which the evidence was produced, if known. */
+  observedAt?: number
+  /** Evidence sport/feed identifier, if known. */
+  feed?: string
+  /** Set when acquisition itself failed (transport error, timeout, etc.). */
+  fetchError?: boolean
+}
+
+export interface EvidenceFinalityDecision {
+  final: boolean
+  /** Present whenever evidence was unusable; absent when evidence was read. */
+  failureClass?: EvidenceFailureClass
+  /** Short, bounded reason suitable for journals. */
+  reason: string
+}
+
+/** Maximum age (seconds) of evidence before it is considered stale. */
+export const SPORTS_EVIDENCE_MAX_AGE_SECS = 6 * 3600
+
+/** Feeds whose text format the heuristics understand. */
+const SUPPORTED_FEEDS: ReadonlySet<string> = new Set(['scores', 'sports-results'])
+
+/**
+ * Evaluate finality from structured evidence, classifying acquisition failures.
+ * Dependency failures defer rather than settle, except past the grace window.
+ */
+export function classifySportsEvidenceFinality(
+  claim: SportsClaim,
+  evidence: SportsEvidence,
+  now: number,
+): EvidenceFinalityDecision {
+  const pastGrace = now > claim.deadline + SPORTS_SETTLE_GRACE_SECS
+  const unusable = (failureClass: EvidenceFailureClass): EvidenceFinalityDecision => ({
+    final: pastGrace,
+    failureClass,
+    reason: `${failureClass}-${pastGrace ? 'past-grace' : 'defer'}`,
+  })
+
+  if (evidence.fetchError) return unusable('unavailable')
+  if (evidence.text === undefined || evidence.text === null) return unusable('malformed')
+  if (evidence.observedAt !== undefined && now - evidence.observedAt > SPORTS_EVIDENCE_MAX_AGE_SECS) {
+    return unusable('stale')
+  }
+  if (evidence.feed !== undefined && !SUPPORTED_FEEDS.has(evidence.feed)) return unusable('unsupported')
+
+  const final = isSportsEventFinal(claim, evidence.text, now)
+  return { final, reason: final ? 'evidence-final' : 'evidence-not-final' }
 }

@@ -13,7 +13,6 @@ function getBaseUrl() {
     process.env.NEXT_PUBLIC_VERCEL_URL ||
     process.env.VERCEL_URL ||
     process.env.NEXT_PUBLIC_APP_URL ||
-    process.env.NAVER_BASE_URL ||
     DEFAULT_BASE_URL;
 
   try {
@@ -33,7 +32,7 @@ const STATIC_ROUTES = [
   "/en/docs",
 ] as const;
 
-export default async function sitemap(): Promise<MetadataRoute> {
+export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   const baseUrl = getBaseUrl();
   const now = new Date();
 
@@ -44,7 +43,7 @@ export default async function sitemap(): Promise<MetadataRoute> {
     priority: route === "/en" ? 1 : 0.7,
   }));
 
-  let claimEntries: MetadataRoute = [];
+  let claimEntries: MetadataRoute.Sitemap = [];
   try {
     const allClaims = await getAllVSFast();
     claimEntries = filterPublicClaims(allClaims).map((claim) => ({

@@ -35,14 +35,7 @@ import type { PersonaSpec } from "../../agents/council/personas";
 import type { PayingWallet } from "../../lib/x402/buyer";
 
 function persona(slug: string, displayName = slug): PersonaSpec {
-  return {
-    slug,
-    displayName,
-    archetype: "llm",
-    systemPrompt: "prompt",
-    baseStakeUsdc: 1,
-    categories: [],
-  };
+  return { slug, displayName, archetype: "llm-biased" } as unknown as PersonaSpec;
 }
 
 function voteInput(partial: Partial<VoteAttemptInput> & Pick<VoteAttemptInput, "slug">): VoteAttemptInput {

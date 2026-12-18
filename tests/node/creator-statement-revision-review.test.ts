@@ -26,6 +26,10 @@ import {
   filterDuplicateCandidates,
 } from "../../agents/market-creator/dedupe";
 
+// Fixtures are dated 2026-11-20; pin the clock so their deadlines stay in the future.
+const FIXTURE_NOW_MS = Date.parse("2026-11-20T12:00:00.000Z");
+Date.now = () => FIXTURE_NOW_MS;
+
 const BASE_SOURCE_TEXT =
   "Bitcoin (BTC, slug=bitcoin): $96,450.00 as of 2026-11-20T12:00:00.000Z";
 
@@ -633,8 +637,8 @@ test("reviewDraftedCandidates applies revisions, binds digests, and deduplicates
   );
 
   for (const candidate of reviewed) {
-    assert.match(candidate.statementDigest, /^[0-9a-f]{64}$/);
-    assert.match(candidate.sourceCommitment, /^[0-9a-f]{64}$/);
+    assert.match(candidate.statementDigest ?? "", /^[0-9a-f]{64}$/);
+    assert.match(candidate.sourceCommitment ?? "", /^[0-9a-f]{64}$/);
     assert.equal(verifyStatementForSigning(candidate).ok, true);
   }
 });

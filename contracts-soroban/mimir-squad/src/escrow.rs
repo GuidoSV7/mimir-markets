@@ -123,18 +123,11 @@ pub fn balance(env: &Env, usdc: &Address) -> i128 {
     token::TokenClient::new(env, usdc).balance(&env.current_contract_address())
 }
 
-/// Read-only preview of the value a cancellation would move. Performs no
-/// transfer, no authority change and no storage write: it only reports the
-/// escrow balance the pool currently holds against its refundable liabilities.
-pub fn preview_refund_capacity(env: &Env, usdc: &Address, refundable: i128) -> i128 {
-    let held = balance(env, usdc);
-    if refundable <= 0 {
-        0
-    } else if refundable < held {
-        refundable
-    } else {
-        held
-    }
+/// Read-only escrow view for settlement readiness: returns the escrow balance
+/// without any state mutation, so callers can report withdrawal availability
+/// independently of resolution.
+pub fn readable_balance(env: &Env, usdc: &Address) -> i128 {
+    balance(env, usdc)
 }
 
 /// Read the escrow balance without trapping. Returns `None` when the token
@@ -147,9 +140,16 @@ pub fn try_balance(env: &Env, usdc: &Address) -> Option<i128> {
     }
 }
 
-/// Read-only escrow view for settlement readiness: returns the escrow balance
-/// without any state mutation, so callers can report withdrawal availability
-/// independently of resolution.
-pub fn readable_balance(env: &Env, usdc: &Address) -> i128 {
-    balance(env, usdc)
+/// Read-only preview of the value a cancellation would move. Performs no
+/// transfer, no authority change and no storage write: it only reports the
+/// escrow balance the pool currently holds against its refundable liabilities.
+pub fn preview_refund_capacity(env: &Env, usdc: &Address, refundable: i128) -> i128 {
+    let held = balance(env, usdc);
+    if refundable <= 0 {
+        0
+    } else if refundable < held {
+        refundable
+    } else {
+        held
+    }
 }

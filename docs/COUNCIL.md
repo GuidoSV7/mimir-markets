@@ -16,6 +16,7 @@ The point isn't to find a single "best" trader. It's the opposite: by giving ten
 - [Decision pipeline](#decision-pipeline)
 - [Self-resolving settlement](#self-resolving-settlement)
 - [Rate-limit strategy](#rate-limit-strategy)
+- [Quorum, equivocation, and outage resilience](#quorum-equivocation-and-outage-resilience)
   - [Peer reasoning cache binding to claim statement digest](#peer-reasoning-cache-binding-to-claim-statement-digest)
 - [Local setup](#local-setup)
 - [Production deploy](#production-deploy)
@@ -320,6 +321,18 @@ The settlement policy in `lib/council/quorum.ts` and peer reasoning in `agents/c
    - If upstream LLM or HTTP provider failures (5xx, timeouts, connection drops) affect some personas, their votes are recorded as `dependency_failure` abstentions.
    - If fewer than `COUNCIL_QUORUM` decisive votes remain, the council degrades conservatively to `fallback_solo` (oracle settles solo from independent evidence).
    - In peer reasoning (`buyPeerReasoning`), provider outages are captured in `outages` and skipped cleanly so remaining available peers can still be consulted without hanging.
+### Peer reasoning cache binding to claim statement digest
+
+Peer reasoning cache entries are cryptographically bound to the claim's statement digest (`claimStatementDigest`):
+
+1. **Statement wording & source commitment:**
+   - The digest hashes the statement wording (`question`, `creatorPosition`, `counterPosition`) and source commitments (`resolutionUrl`, `settlementRule`, `contextHash`).
+   - Any change to wording or resolution source produces a new digest, invalidating existing cache entries and triggering fresh reasoning without serving stale rationale.
+2. **Independent claim caching:**
+   - Cache entries are keyed by `${claimId}:${buyerSlug}:${statementDigest}` (in agent memory) and `${claimId}:${slug}:${statementDigest}` (in the `/api/council/reasoning` endpoint cache).
+   - Invalidation for one claim never bleeds into or invalidates entries for unrelated claims.
+3. **Quorum verification (`lib/council/quorum.ts`):**
+   - Quorum evaluation checks `VoteAttemptInput.statementDigest` against `expectedStatementDigest`. If wording or commitments change between vote generation and tally, the attempt is classified as `stale`, preventing quorum settlement on mismatched statements.
 
 ---
 

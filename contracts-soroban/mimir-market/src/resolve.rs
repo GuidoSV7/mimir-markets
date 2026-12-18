@@ -20,14 +20,16 @@
 
 use soroban_sdk::{Address, BytesN, Env, String, Vec};
 
-use crate::claim_history;
 use crate::escrow;
 use crate::events;
 use crate::fees;
 use crate::storage;
+use crate::claim_history;
 use crate::types::{
-    Challenger, Claim, ClaimPreflight, ClaimState, Error, PayoutQuote, PreflightReason, Verdict,
-    WinnerSide,
+    Challenger, Claim, ClaimPreflight, ClaimState, Error, PayoutQuote, PreflightReason,
+    ResolutionExpirationPolicy,
+    TransitionKind, Verdict, WinnerSide, CHALLENGE_LOCK_SECONDS, MAX_CONFIDENCE, ORACLE_TIMELOCK_SECONDS,
+    RESOLUTION_EXPIRY_SECONDS, VERDICT_VERSION_V1,
 };
 use crate::util;
 
@@ -184,6 +186,7 @@ pub fn resolve_claim_versioned(
     util::validate_resolution_summary(&claim, &summary)?;
 
     claim.state = ClaimState::Resolved;
+    claim.revision = claim.revision.checked_add(1).ok_or(Error::Overflow)?;
     claim.winner_side = winner_side;
     claim.resolution_summary = summary.clone();
     claim.confidence = confidence;
@@ -263,7 +266,6 @@ pub fn resolve_claim_versioned(
     }
     .publish(env);
     
-    claim.revision = claim.revision.checked_add(1).ok_or(Error::Overflow)?;
     storage::set_claim(env, claim_id, &claim);
     claim_history::record(
         env,
@@ -524,7 +526,15 @@ pub fn claim_fees(env: &Env, who: Address) -> Result<i128, Error> {
     storage::clear_accrued_fees(env, &who); // effects before interaction
     storage::add_claimed_fees(env, &who, amount);
     storage::add_lifetime_fees_claimed(env, amount);
-    storage::add_claimed_fees(env, &who, amount);
+
+    let unclassed = (amount - (plat_part + owner_part)).max(0);
+    if plat_part + unclassed > 0 {
+        storage::add_platform_fees_claimed(env, plat_part + unclassed);
+    }
+    if owner_part > 0 {
+        storage::add_agent_owner_fees_claimed(env, owner_part);
+    }
+
     let usdc = storage::usdc(env)?;
     escrow::push(env, &usdc, &who, amount);
     events::FeeClaimed {

@@ -106,6 +106,7 @@ export interface BuildPortfolioPerformanceManifestInput {
   cache: VSCacheFreshness;
   window?: PerformanceWindow;
 }
+export type PerformanceState = "available" | "unavailable" | "insufficient-history";
 
 export interface PortfolioPerformanceResponse {
   points: PnlPoint[];
@@ -113,6 +114,119 @@ export interface PortfolioPerformanceResponse {
   cache: VSCacheFreshness;
   /** Reproducible statement manifest binding positions, price conventions, and coverage to a digest. */
   manifest?: PortfolioPerformanceStatementManifest;
+  /** Explicit performance state without inventing zero returns for missing samples. */
+  state?: PerformanceState;
+  /** Observation coverage: last trusted ledger and known unobserved intervals. */
+  coverage?: PerformanceObservationCoverage;
+}
+
+/** A span (ms timestamps) for which no observations exist; never rendered as zero. */
+export interface PerformanceMissingInterval {
+  startTimestamp: number;
+  endTimestamp: number;
+  reason?: string;
+}
+
+export interface PerformanceObservationCoverage {
+  /** Last ledger the index trusts as fully ingested, or null when unknown. */
+  lastTrustedLedger: number | null;
+  missingIntervals: PerformanceMissingInterval[];
+}
+
+function isPositiveTimestamp(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
+function isPerformanceMissingInterval(value: unknown): value is PerformanceMissingInterval {
+  if (!value || typeof value !== "object") return false;
+  const item = value as Record<string, unknown>;
+  return (
+    isPositiveTimestamp(item.startTimestamp) &&
+    isPositiveTimestamp(item.endTimestamp) &&
+    item.endTimestamp > item.startTimestamp &&
+    (item.reason === undefined || typeof item.reason === "string")
+  );
+}
+
+export function isPerformanceObservationCoverage(
+  value: unknown,
+): value is PerformanceObservationCoverage {
+  if (!value || typeof value !== "object") return false;
+  const coverage = value as Record<string, unknown>;
+  const ledger = coverage.lastTrustedLedger;
+  if (ledger !== null && !(Number.isSafeInteger(ledger) && (ledger as number) >= 0)) return false;
+  return (
+    Array.isArray(coverage.missingIntervals) &&
+    coverage.missingIntervals.every(isPerformanceMissingInterval)
+  );
+}
+
+/** Parse a stored ledger sequence; anything but a non-negative integer is null (fail closed). */
+export function parseTrustedLedger(value: unknown): number | null {
+  if (typeof value === "number") {
+    return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  }
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) ? parsed : null;
+}
+
+export function formatTrustedLedger(ledger: number | null | undefined): string {
+  return typeof ledger === "number" ? `#${ledger.toLocaleString("en-US")}` : "unavailable";
+}
+
+/** Drop malformed intervals, sort by start, and merge overlapping or touching spans. */
+export function normalizeMissingIntervals(
+  intervals: readonly PerformanceMissingInterval[] | null | undefined,
+): PerformanceMissingInterval[] {
+  if (!Array.isArray(intervals)) return [];
+  const sorted = intervals
+    .filter(isPerformanceMissingInterval)
+    .slice()
+    .sort((a, b) => a.startTimestamp - b.startTimestamp || a.endTimestamp - b.endTimestamp);
+  const merged: PerformanceMissingInterval[] = [];
+  for (const interval of sorted) {
+    const last = merged[merged.length - 1];
+    if (last && interval.startTimestamp <= last.endTimestamp) {
+      const reason = last.reason ?? interval.reason;
+      merged[merged.length - 1] = {
+        startTimestamp: last.startTimestamp,
+        endTimestamp: Math.max(last.endTimestamp, interval.endTimestamp),
+        ...(reason !== undefined ? { reason } : {}),
+      };
+      continue;
+    }
+    merged.push({
+      startTimestamp: interval.startTimestamp,
+      endTimestamp: interval.endTimestamp,
+      ...(interval.reason !== undefined ? { reason: interval.reason } : {}),
+    });
+  }
+  return merged;
+}
+
+/**
+ * Split a time-ordered series into observed segments so a chart never draws a
+ * line (and so never implies a value, including zero) across a missing interval.
+ */
+export function splitPointsByMissingIntervals<T extends { timestamp: number }>(
+  points: readonly T[],
+  intervals: readonly PerformanceMissingInterval[],
+): T[][] {
+  if (points.length === 0) return [];
+  const segments: T[][] = [[points[0]]];
+  for (let i = 1; i < points.length; i += 1) {
+    const prev = points[i - 1].timestamp;
+    const next = points[i].timestamp;
+    const gapBetween = intervals.some(
+      (interval) => interval.startTimestamp < next && interval.endTimestamp > prev,
+    );
+    if (gapBetween) segments.push([points[i]]);
+    else segments[segments.length - 1].push(points[i]);
+  }
+  return segments;
 }
 
 const SIGNED_INTEGER_RE = /^-?\d+$/;
@@ -130,18 +244,18 @@ function isNonNegativeInt(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value >= 0;
 }
 
-function isCanonicalJsonValue(value: unknown): string {
+function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== "object") {
     return JSON.stringify(value);
   }
   if (Array.isArray(value)) {
-    return `[${value.map((item) => isCanonicalJsonValue(item)).join(",")}]`;
+    return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
   }
   const entries = Object.entries(value as Record<string, unknown>)
     .filter(([, entryValue]) => entryValue !== undefined)
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   return `{${entries
-    .map(([key, entryValue]) => `${JSON.stringify(key)}:${isCanonicalJsonValue(entryValue)}`)
+    .map(([key, entryValue]) => `${JSON.stringify(key)}:${canonicalJson(entryValue)}`)
     .join(",")}}`;
 }
 
@@ -152,7 +266,7 @@ function isCanonicalJsonValue(value: unknown): string {
 export function computePortfolioPerformanceManifestDigest(
   payload: PortfolioPerformanceStatementPayload,
 ): string {
-  return sha256Hex(isCanonicalJsonValue(payload));
+  return sha256Hex(canonicalJson(payload));
 }
 
 function comparePositions(
@@ -571,18 +685,6 @@ function isCacheFreshness(value: unknown): value is VSCacheFreshness {
   );
 }
 
-function isValidPnlPoint(point: unknown): point is PnlPoint {
-  if (!point || typeof point !== "object") return false;
-  const item = point as Record<string, unknown>;
-  return (
-    typeof item.timestamp === "number" &&
-    Number.isFinite(item.timestamp) &&
-    item.timestamp > 0 &&
-    typeof item.value === "number" &&
-    Number.isFinite(item.value)
-  );
-}
-
 /**
  * Deduce the explicit performance state without inventing zero returns.
  *
@@ -670,6 +772,15 @@ export function isPortfolioPerformanceResponse(
   ) return false;
   if (!Array.isArray(response.points) || !isCacheFreshness(response.cache)) return false;
 
+  if (
+    response.state !== undefined &&
+    response.state !== "available" &&
+    response.state !== "unavailable" &&
+    response.state !== "insufficient-history"
+  ) {
+    return false;
+  }
+
   const pointsValid = response.points.every((point) => {
     if (!point || typeof point !== "object") return false;
     const item = point as Record<string, unknown>;
@@ -683,76 +794,9 @@ export function isPortfolioPerformanceResponse(
   });
   if (!pointsValid) return false;
 
-  if (response.manifest !== undefined) {
-    if (!isPortfolioPerformanceStatementManifest(response.manifest)) return false;
-    const verification = verifyPortfolioPerformanceManifest(response.manifest, {
-      points: response.points as PnlPoint[],
-    });
-    if (!verification.ok) return false;
+  if (response.coverage !== undefined && !isPerformanceObservationCoverage(response.coverage)) {
+    return false;
   }
-
-  return true;
-}
-
-/**
- * Build comparison series and metadata from a set of fixed snapshots.
- * Ensures all snapshots use the same metric definition, and prevents mutation by live updates.
- */
-export function comparePortfolioSnapshots(
-  snapshots: readonly PortfolioSnapshot[],
-  expectedMetric: "realised_pnl_usdc" | "cumulative_pnl_usdc" = "cumulative_pnl_usdc",
-): PortfolioSnapshotComparison {
-  if (snapshots.length === 0) {
-    return { metric: expectedMetric, snapshots: [] };
-  }
-
-  for (const s of snapshots) {
-    if (!isPortfolioSnapshot(s)) {
-      throw new Error(`Invalid portfolio snapshot encountered: ${s?.id ?? "unknown"}`);
-    }
-    if (s.metric !== expectedMetric) {
-      throw new Error(
-        `Metric mismatch in snapshot comparison: expected ${expectedMetric}, got ${s.metric} on snapshot ${s.id}`,
-      );
-    }
-  }
-
-  return {
-    metric: expectedMetric,
-    snapshots: snapshots.map((s) => ({
-      ...s,
-      // Deep freeze guarantee
-      points: s.points.map((p) => ({ ...p })),
-      frozen: true,
-    })),
-  };
-}
-
-/**
- * Safe update helper that prevents live refreshes from altering reviewed historical snapshots.
- *
- * If a snapshot is marked `frozen`, any incoming live update for that snapshot id is discarded,
- * preserving historical integrity.
- */
-export function applyLiveRefreshToSnapshots(
-  currentSnapshots: readonly PortfolioSnapshot[],
-  incomingUpdate: { id: string; points: PnlPoint[]; settled: number },
-): PortfolioSnapshot[] {
-  return currentSnapshots.map((snap) => {
-    if (snap.id === incomingUpdate.id) {
-      if (snap.frozen) {
-        // Historical comparison snapshot is frozen against live revalidation.
-        return snap;
-      }
-      return {
-        ...snap,
-        points: incomingUpdate.points.map((p) => ({ ...p })),
-        settled: incomingUpdate.settled,
-      };
-    }
-    return snap;
-  });
-  if (!pointsValid) return false;
 
   if (response.manifest !== undefined) {
     if (!isPortfolioPerformanceStatementManifest(response.manifest)) return false;
@@ -785,25 +829,8 @@ export const DEFAULT_PERFORMANCE_RANGE: PerformanceRangeState = {
   range: "all",
 };
 
-export const MAX_TABLE_ROWS = 50;
-
-export function formatChartDay(timestamp: number): string {
-  return new Date(timestamp).toISOString().slice(5, 10);
-}
-
-export function buildPerformanceChartRows(
-  points: Array<{ timestamp: number; value: number }> = [],
-  valueSuffix: string = " USDC",
-) {
-  const total = points.length;
-  const truncated = total > MAX_TABLE_ROWS;
-  const slice = truncated ? points.slice(-MAX_TABLE_ROWS) : points;
-  const rows = slice.map((p) => ({
-    date: formatChartDay(p.timestamp),
-    value: `${p.value.toFixed(2)}${valueSuffix}`,
-  }));
-  return { rows, total, truncated };
-}
+// One implementation for the chart table rows; re-exported for existing importers.
+export { MAX_TABLE_ROWS, buildPerformanceChartRows, formatChartDay } from "./performance-chart-rows";
 
 /**
  * Checks whether a value is one of the supported preset chart ranges.
@@ -998,6 +1025,11 @@ export function resolveRangeTimeWindow(
   return { sinceMs, untilMs };
 }
 
+/** A missing sample (null/undefined) is kept as a gap; only a non-finite number is malformed. */
+function hasNonFiniteValue(point: { value?: number | null }): boolean {
+  return point.value !== null && point.value !== undefined && !Number.isFinite(point.value);
+}
+
 /**
  * Pure performance reducer: filters and reduces historical results derived from
  * indexed market observations into the active range.
@@ -1005,7 +1037,7 @@ export function resolveRangeTimeWindow(
  * Contradictory or invalid time bounds are rejected, failing closed or falling back
  * to the safe baseline points without injecting NaNs or corrupting SVG coordinates.
  */
-export function reducePerformancePoints<T extends { timestamp: number; value: number }>(
+export function reducePerformancePoints<T extends { timestamp: number; value?: number | null }>(
   points: readonly T[],
   rangeOrBounds?: PerformanceRangeState | PortfolioChartRange | TimeBounds | null,
   nowMs: number = Date.now(),
@@ -1024,15 +1056,13 @@ export function reducePerformancePoints<T extends { timestamp: number; value: nu
   const validation = validateTimeBounds(state.from, state.to);
   if (!validation.valid) {
     // Contradictory / invalid bounds rejected; preserve safe valid series
-    return points.filter(
-      (p) => Number.isFinite(p.timestamp) && p.timestamp > 0 && Number.isFinite(p.value),
-    );
+    return points.filter((p) => Number.isFinite(p.timestamp) && p.timestamp > 0 && !hasNonFiniteValue(p));
   }
 
   const { sinceMs, untilMs } = resolveRangeTimeWindow(state, nowMs);
 
   return points.filter((point) => {
-    if (!Number.isFinite(point.timestamp) || point.timestamp <= 0 || !Number.isFinite(point.value)) {
+    if (!Number.isFinite(point.timestamp) || point.timestamp <= 0 || hasNonFiniteValue(point)) {
       return false;
     }
     if (sinceMs !== undefined && point.timestamp < sinceMs) return false;
@@ -1092,4 +1122,195 @@ export function performanceRangeReducer(
     default:
       return state;
   }
+}
+
+
+/**
+ * A reviewed, fixed snapshot of portfolio performance.
+ *
+ * Used for historical comparison against other snapshots or benchmarks.
+ * Because a snapshot is immutable once reviewed, it carries an explicit
+ * `id` or label, the frozen timestamp at which it was captured,
+ * and the metric definition it was evaluated under.
+ */
+export interface PortfolioSnapshot {
+  id: string;
+  label: string;
+  capturedAt: number;
+  metric: "realised_pnl_usdc" | "cumulative_pnl_usdc";
+  points: PnlPoint[];
+  settled: number;
+  /** When true, live portfolio refetches or polling cannot mutate this snapshot. */
+  frozen: boolean;
+}
+
+/**
+ * A comparison payload containing multiple fixed snapshots evaluated under
+ * the identical metric definition.
+ */
+export interface PortfolioSnapshotComparison {
+  metric: "realised_pnl_usdc" | "cumulative_pnl_usdc";
+  snapshots: PortfolioSnapshot[];
+}
+
+function isValidPnlPoint(point: unknown): point is PnlPoint {
+  if (!point || typeof point !== "object") return false;
+  const item = point as Record<string, unknown>;
+  return (
+    typeof item.timestamp === "number" &&
+    Number.isFinite(item.timestamp) &&
+    item.timestamp > 0 &&
+    typeof item.value === "number" &&
+    Number.isFinite(item.value)
+  );
+}
+
+
+/**
+ * Type guard for a single fixed portfolio snapshot.
+ */
+export function isPortfolioSnapshot(value: unknown): value is PortfolioSnapshot {
+  if (!value || typeof value !== "object") return false;
+  const snap = value as Record<string, unknown>;
+  if (
+    typeof snap.id !== "string" ||
+    snap.id.trim().length === 0 ||
+    typeof snap.label !== "string" ||
+    typeof snap.capturedAt !== "number" ||
+    !Number.isFinite(snap.capturedAt) ||
+    snap.capturedAt <= 0 ||
+    (snap.metric !== "realised_pnl_usdc" && snap.metric !== "cumulative_pnl_usdc") ||
+    typeof snap.settled !== "number" ||
+    !Number.isInteger(snap.settled) ||
+    snap.settled < 0 ||
+    typeof snap.frozen !== "boolean" ||
+    !Array.isArray(snap.points)
+  ) {
+    return false;
+  }
+  return snap.points.every(isValidPnlPoint);
+}
+
+/**
+ * Type guard for a multi-snapshot portfolio comparison.
+ *
+ * Verifies that all snapshots share the exact same metric definition and each snapshot
+ * is validly structured and frozen.
+ */
+export function isPortfolioSnapshotComparison(
+  value: unknown,
+): value is PortfolioSnapshotComparison {
+  if (!value || typeof value !== "object") return false;
+  const comp = value as Record<string, unknown>;
+  if (
+    (comp.metric !== "realised_pnl_usdc" && comp.metric !== "cumulative_pnl_usdc") ||
+    !Array.isArray(comp.snapshots)
+  ) {
+    return false;
+  }
+  return comp.snapshots.every(
+    (s) => isPortfolioSnapshot(s) && s.metric === comp.metric,
+  );
+}
+
+/**
+ * Creates an immutable, frozen snapshot from a portfolio performance response or point series.
+ */
+export function freezePortfolioSnapshot(
+  id: string,
+  label: string,
+  source: { points: PnlPoint[]; settled?: number },
+  opts: {
+    capturedAt?: number;
+    metric?: "realised_pnl_usdc" | "cumulative_pnl_usdc";
+  } = {},
+): Readonly<PortfolioSnapshot> {
+  const metric = opts.metric ?? "cumulative_pnl_usdc";
+  const capturedAt = opts.capturedAt ?? Date.now();
+  const settled = source.settled ?? source.points.length;
+
+  const points: PnlPoint[] = source.points.map((p) => ({
+    timestamp: p.timestamp,
+    value: p.value,
+  }));
+
+  const snapshot: PortfolioSnapshot = {
+    id,
+    label,
+    capturedAt,
+    metric,
+    points,
+    settled,
+    frozen: true,
+  };
+
+  if (!isPortfolioSnapshot(snapshot)) {
+    throw new Error("Invalid portfolio snapshot creation arguments");
+  }
+
+  return Object.freeze({
+    ...snapshot,
+    // Frozen at runtime; typed as the mutable PortfolioSnapshot shape callers already use.
+    points: Object.freeze(points.map((p) => Object.freeze({ ...p }))) as unknown as PnlPoint[],
+  });
+}
+
+/**
+ * Build comparison series and metadata from a set of fixed snapshots.
+ * Ensures all snapshots use the same metric definition, and prevents mutation by live updates.
+ */
+export function comparePortfolioSnapshots(
+  snapshots: readonly PortfolioSnapshot[],
+  expectedMetric: "realised_pnl_usdc" | "cumulative_pnl_usdc" = "cumulative_pnl_usdc",
+): PortfolioSnapshotComparison {
+  if (snapshots.length === 0) {
+    return { metric: expectedMetric, snapshots: [] };
+  }
+
+  for (const s of snapshots) {
+    if (!isPortfolioSnapshot(s)) {
+      throw new Error(`Invalid portfolio snapshot encountered: ${(s as { id?: string } | null)?.id ?? "unknown"}`);
+    }
+    if (s.metric !== expectedMetric) {
+      throw new Error(
+        `Metric mismatch in snapshot comparison: expected ${expectedMetric}, got ${s.metric} on snapshot ${s.id}`,
+      );
+    }
+  }
+
+  return {
+    metric: expectedMetric,
+    snapshots: snapshots.map((s) => ({
+      ...s,
+      // Deep freeze guarantee
+      points: s.points.map((p) => ({ ...p })),
+      frozen: true,
+    })),
+  };
+}
+
+/**
+ * Safe update helper that prevents live refreshes from altering reviewed historical snapshots.
+ *
+ * If a snapshot is marked `frozen`, any incoming live update for that snapshot id is discarded,
+ * preserving historical integrity.
+ */
+export function applyLiveRefreshToSnapshots(
+  currentSnapshots: readonly PortfolioSnapshot[],
+  incomingUpdate: { id: string; points: PnlPoint[]; settled: number },
+): PortfolioSnapshot[] {
+  return currentSnapshots.map((snap) => {
+    if (snap.id === incomingUpdate.id) {
+      if (snap.frozen) {
+        // Historical comparison snapshot is frozen against live revalidation.
+        return snap;
+      }
+      return {
+        ...snap,
+        points: incomingUpdate.points.map((p) => ({ ...p })),
+        settled: incomingUpdate.settled,
+      };
+    }
+    return snap;
+  });
 }

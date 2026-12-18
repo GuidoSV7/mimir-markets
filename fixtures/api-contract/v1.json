@@ -850,6 +850,27 @@
       }
     },
     {
+      "code": "precondition_failed",
+      "status": 412,
+      "retryable": true,
+      "retryAfterSeconds": 0,
+      "response": {
+        "status": 412,
+        "body": {
+          "error": {
+            "code": "precondition_failed",
+            "message": "Fixture: precondition_failed",
+            "retryable": true,
+            "retryAfterSeconds": 0,
+            "trace_id": "mh_00000000000000000000000000000001"
+          }
+        },
+        "headers": {
+          "x-mimir-trace-id": "mh_00000000000000000000000000000001"
+        }
+      }
+    },
+    {
       "code": "rate_limited",
       "status": 429,
       "retryable": true,

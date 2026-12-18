@@ -18,12 +18,10 @@ interface Particle {
 
 export default function Confetti({ active }: { active: boolean }) {
   const [particles, setParticles] = useState<Particle[]>([]);
-  // Wait for the client preference before creating animated particles.
-  const [reducedMotion, setReducedMotion] = useState<boolean | null>(null);
+  const [reducedMotion, setReducedMotion] = useState(false);
 
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
-      setReducedMotion(false);
       return;
     }
 
@@ -37,10 +35,21 @@ export default function Confetti({ active }: { active: boolean }) {
   }, []);
 
   useEffect(() => {
-    if (!active || reducedMotion !== false) {
+    if (!active || reducedMotion) {
       setParticles([]);
       return;
     }
+
+    const mediaQuery =
+      typeof window !== "undefined"
+        ? window.matchMedia("(prefers-reduced-motion: reduce)")
+        : null;
+
+    if (mediaQuery?.matches) {
+      setParticles([]);
+      return;
+    }
+
     setParticles(
       Array.from({ length: PARTICLE_COUNT }, (_, i) => ({
         id: i,
@@ -55,7 +64,7 @@ export default function Confetti({ active }: { active: boolean }) {
     );
   }, [active, reducedMotion]);
 
-  if (!active || reducedMotion !== false || particles.length === 0) return null;
+  if (!active || reducedMotion || particles.length === 0) return null;
 
   return (
     <div

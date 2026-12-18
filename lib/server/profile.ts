@@ -1,4 +1,4 @@
-/*
+/**
  * Whoever is behind an address.
  *
  * Every address on Mimir is one of three things and the page has to say which:
@@ -64,7 +64,7 @@ export interface OwnedAgentView extends DirectoryAgent {
 }
 
 export interface ProfileView {
-  /** A stellar strkey — `G …` account or `C…` contract — exactly as validated. */
+  /** A Stellar strkey — `G…` account or `C…` contract — exactly as validated. */
   address: string;
   /** Set when this address IS an agent rather than a person. */
   agent: DirectoryAgent | null;
@@ -113,8 +113,11 @@ function ownedDirectoryAgent(record: AgentRecord): DirectoryAgent | null {
 }
 
 export async function buildProfile(
-  rawAddress: string, window: TimeWindow = "all", nowMs = Date.now(),
+  rawAddress: string,
+  window: TimeWindow = "all",
+  nowMs = Date.now(),
   dataSources: ProfileDataSources = defaultDataSources,
+  cursor: string | null = null,
 ): Promise<ProfileView | null> {
   // A Stellar strkey, used verbatim from here on. The `/^0x…{40}$/` guard this
   // replaced rejected every real address, so every profile page returned null;

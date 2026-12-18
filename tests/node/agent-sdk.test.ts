@@ -1,11 +1,11 @@
+import assert from "node:assert/strict";
 import { test } from "node:test";
-import assert from "node:assert";
 
 import {
   MimirAgentClient,
   MimirApiError,
   AGENT_API_ACTIONS,
-} from "../../sdk/agents.ts";
+} from "../../sdk/agents";
 
 type CapturedRequest = {
   url: string;
@@ -47,11 +47,9 @@ test("every action has a client method", () => {
     baseUrl: "https://api.example.test",
     fetch: stubFetch(() => jsonResponse({ ok: true })).fetch,
   });
-  const proto = MimirAgentClient.prototype as Record<string, unknown>;
   for (const action of AGENT_API_ACTIONS) {
-    const method = proto[action];
+    const method = (client as unknown as Record<string, unknown>)[action];
     assert.equal(typeof method, "function", `missing client method for action ${action}`);
-    assert.equal(typeof (client as any)[action], "function");
   }
 });
 
@@ -82,10 +80,7 @@ test("refuses owner-signed actions locally when apiKey is set", async () => {
   });
 
   const ownerAction = (client as any).issueKey;
-  if (typeof ownerAction !== "function") {
-    // if issueKey is not owner-signed in this build, the local refusal check is not applicable
-    return;
-  }
+  assert.equal(typeof ownerAction, "function");
 
   await assert.rejects(
     () => ownerAction.call(client, {}),
@@ -98,11 +93,11 @@ test("refuses owner-signed actions locally when apiKey is set", async () => {
   assert.equal(stub.calls.length, 0, "owner-signed action must not be sent");
 });
 
-test("surfaces apiError envelope as MimirApiError", async () => {
+test("surfaces the API error envelope as MimirApiError", async () => {
   const stub = stubFetch(() =>
     jsonResponse(
       {
-        apiError: {
+        error: {
           code: "insufficient_spend",
           message: "spend limit exceeded",
           retryable: false,

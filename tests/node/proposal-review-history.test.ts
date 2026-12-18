@@ -55,6 +55,22 @@ function installFakePool(): void {
       return { rows: [row], rowCount: 1 };
     }
 
+    // A live, in-review proposal, so the expiry gate (#984) lets the action through.
+    if (/FROM market_proposals WHERE proposal_id/i.test(trimmed)) {
+      const now = Date.now();
+      return {
+        rows: [{
+          proposal_id: String(args[0]),
+          created_at: now,
+          queued_at: now,
+          deadline: Math.floor(now / 1000) + 30 * 86_400,
+          review_status: "in_review",
+          reviewed_at: null,
+        }],
+        rowCount: 1,
+      };
+    }
+
     if (trimmed.includes("FROM proposal_review_history")) {
       let filtered = [...historyRows];
       let argIndex = 0;

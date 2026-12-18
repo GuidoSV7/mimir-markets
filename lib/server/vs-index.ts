@@ -31,6 +31,7 @@ import {
   upsertClaimsBatch,
   upsertChallengers,
   type ChallengerRow,
+  type ClaimFilters,
   type ClaimRow,
 } from "@/lib/db";
 import {
@@ -975,12 +976,12 @@ export interface VsFeedOptions {
 export async function getVsFeedSnapshot(
   options: VsFeedOptions = {}
 ): Promise<VSFeedSnapshot> {
+  const { forceRefresh = false, cursor, limit = 50, category, states, creator, sort } = options;
   try {
-    const { forceRefresh = false, cursor, limit = 50, category, states, creator, sort } = options;
     const orderBy = sortToOrderBy(sort);
     const rows = await getClaimsByFilter({
       visibility: "public",
-      category: category ? [category] : undefined,
+      categories: category ? [category] : undefined,
       states,
       creator,
       orderBy,
@@ -1003,7 +1004,7 @@ export async function getVsFeedSnapshot(
       await reconcileVsIndex();
       const refreshedRows = await getClaimsByFilter({
         visibility: "public",
-        category: category ? [category] : undefined,
+        categories: category ? [category] : undefined,
         states,
         creator,
         orderBy,
@@ -1086,7 +1087,7 @@ export async function getVsDetailSnapshot(vsId: number): Promise<VSDetailSnapsho
     if (row?.visibility === "private") {
       return {
         item: null,
-        cache: buildDetailCacheFreshness(row),
+        cache: await buildDetailCacheFreshness(row),
       };
     }
 
@@ -1103,7 +1104,7 @@ export async function getVsDetailSnapshot(vsId: number): Promise<VSDetailSnapsho
     ) {
       return {
         item: claimRowToVSData(row, challengerRows),
-        cache: buildDetailCacheFreshness(row),
+        cache: await buildDetailCacheFreshness(row),
       };
     }
 
@@ -1120,7 +1121,7 @@ export async function getVsDetailSnapshot(vsId: number): Promise<VSDetailSnapsho
     if (row) {
       return {
         item: claimRowToVSData(row, challengerRows),
-        cache: buildDetailCacheFreshness(row),
+        cache: await buildDetailCacheFreshness(row),
       };
     }
 

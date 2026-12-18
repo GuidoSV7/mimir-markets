@@ -108,7 +108,7 @@ export interface CouncilIndependenceReport {
 }
 
 export interface CouncilIndependenceOptions {
-  env?: NodeJS.ProcessEnv;
+  env?: Readonly<Record<string, string | undefined>>;
   classicPersonas?: readonly PersonaSpec[];
   philosophers?: readonly PersonaSpec[];
   providerOverride?: string;
@@ -135,7 +135,7 @@ export interface QuorumIndependenceEvaluation {
   warning?: string;
 }
 
-function detectConfiguredProvider(env: NodeJS.ProcessEnv): string {
+function detectConfiguredProvider(env: Readonly<Record<string, string | undefined>>): string {
   const forced = env.LLM_PROVIDER?.toLowerCase().trim();
   if (forced) return forced;
   if (env.GEMINI_API_KEY?.trim()) return "gemini";
@@ -149,7 +149,7 @@ function detectConfiguredProvider(env: NodeJS.ProcessEnv): string {
   }
 }
 
-function detectConfiguredModel(env: NodeJS.ProcessEnv, provider: string): string {
+function detectConfiguredModel(env: Readonly<Record<string, string | undefined>>, provider: string): string {
   if (env.ORACLE_LLM_MODEL?.trim()) return env.ORACLE_LLM_MODEL.trim();
   try {
     return activeLLMModel();
@@ -238,7 +238,7 @@ export function buildCouncilIndependenceReport(
   const personaProfiles: Record<string, PersonaIndependenceProfile> = {};
 
   for (const p of active) {
-    const isPhil = isPhilosopher(p.slug) || (p as { track?: string }).track === "philosopher";
+    const isPhil = isPhilosopher(p) || (p as { track?: string }).track === "philosopher";
     const track = isPhil ? "philosopher" : "classic";
     tracksGroup[track].push(p.slug);
 

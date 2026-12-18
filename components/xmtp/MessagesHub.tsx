@@ -16,10 +16,21 @@ import {
   isSampleVsIdForXmtp,
 } from "@/lib/xmtp/vs-chat-eligibility";
 import {
-  clearThreadRead,
-  isThreadUnread,
+  loadReadState,
   markThreadRead,
+  saveReadState,
 } from "@/lib/xmtp/read-state";
+
+// Hub-level markers are keyed per market, apart from the DM-keyed markers the
+// open thread records. The hub has no per-thread message timestamps, so a
+// market counts as unread until it has been opened or marked read.
+const hubReadKey = (vsId: number) => `vs:${vsId}`;
+
+function markHubThreadRead(vsId: number): void {
+  const current = loadReadState();
+  const next = markThreadRead(current, hubReadKey(vsId), Date.now());
+  if (next !== current) saveReadState(next);
+}
 import { getVSTotalPot } from "@/lib/contract";
 import { useXmtp } from "@/lib/xmtp/XmtpProvider";
 import {
@@ -195,12 +206,7 @@ export default function MessagesHub() {
   const [readTick, setReadTick] = useState(0);
 
   const markRead = useCallback((vsId: number) => {
-    markThreadRead(vsId, Date.now());
-    setReadTick((n) => n + 1);
-  }, []);
-
-  const clearRead = useCallback((vsId: number) => {
-    clearThreadRead(vsId);
+    markHubThreadRead(vsId);
     setReadTick((n) => n + 1);
   }, []);
 
@@ -281,7 +287,7 @@ export default function MessagesHub() {
 
   useEffect(() => {
     if (selectedVsId == null) return;
-    markThreadRead(selectedVsId, Date.now());
+    markHubThreadRead(selectedVsId);
     setReadTick((n) => n + 1);
   }, [selectedVsId]);
 
@@ -306,9 +312,10 @@ export default function MessagesHub() {
 
   const unreadByVsId = useMemo(() => {
     void readTick;
+    const readState = loadReadState();
     const map = new Map<number, boolean>();
     for (const vs of eligible) {
-      map.set(vs.id, isThreadUnread(vs.id));
+      map.set(vs.id, !(hubReadKey(vs.id) in readState));
     }
     return map;
   }, [eligible, readTick]);
@@ -664,7 +671,7 @@ export default function MessagesHub() {
                                     {isUnread ? (
                                       <button
                                         type="button"
-                                        onClick={() => clearRead(vs.id)}
+                                        onClick={() => markRead(vs.id)}
                                         className="focus-ring mr-auto inline-flex min-h-[44px] items-center gap-1 rounded-md font-display text-[10px] font-bold uppercase tracking-[0.14em] text-pv-muted transition-colors hover:text-pv-text"
                                       >
                                         {t("markRead")}

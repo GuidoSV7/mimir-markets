@@ -13,8 +13,6 @@
 //!                duplicate ids return consistent values
 //! withdrawable – order mirrors input, unknown addresses return 0, over-sized
 //!                input is rejected before any storage read
-//! limits       – `get_contract_limits` returns a bounded, versioned response
-//!                exposing MAX_BATCH_SIZE, so clients need not probe failures
 
 extern crate std;
 
@@ -102,7 +100,7 @@ fn contract_limits_is_read_only() {
         f.escrow_balance(),
         "reading limits must not touch escrow"
     );
-    assert!(f.client().try_get_claim(&claim_ids[0]).is_ok());
+    let _ = f.client().get_claim(&claim_ids[0]);
 }
 
 // ── positive ──────────────────────────────────────────────────────────────────
@@ -421,6 +419,7 @@ fn batch_includes_mixed_states() {
 
     let ids = sdk_ids(&f, &[id_open, id_active, id_resolved]);
     let batch = f.client().get_claims_batch(&ids);
+
     assert_eq!(batch.len(), 3);
     assert_eq!(
         batch.get(0).unwrap().unwrap().state,

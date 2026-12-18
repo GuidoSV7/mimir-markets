@@ -1,12 +1,12 @@
 {
   "name": "mimir",
   "version": "0.1.0",
+  "private": true,
   "license": "AGPL-3.0-or-later",
   "engines": {
     "node": ">=22.0.0"
   },
   "scripts": {
-    "prepack": "node scripts/check-tracked-path-case.mjs",
     "oracle:scenarios": "tsx scripts/oracle-outage-scenarios.ts",
     "oracle:compare": "tsx scripts/oracle-policy-compare.ts",
     "oracle:policy-compare": "tsx scripts/oracle-policy-compare.ts",
@@ -64,6 +64,7 @@
     "market-creator:manifest": "tsx scripts/market-creator-manifest.ts",
     "market-creator": "tsx --env-file-if-exists=.env.local agents/market-creator/index.ts",
     "council": "tsx --env-file-if-exists=.env.local agents/council/index.ts",
+    "report:council-independence": "tsx scripts/report-council-independence.ts",
     "sync": "tsx --env-file-if-exists=.env.local agents/sync/index.ts",
     "traders": "tsx --env-file-if-exists=.env.local agents/traders/index.ts",
     "workers": "concurrently --names oracle,creator,council,sync,traders --kill-others-on-fail -c blue,magenta,green,cyan,yellow \"npm:oracle\" \"npm:market-creator\" \"npm:council\" \"npm:sync\" \"npm:traders\"",
@@ -92,7 +93,11 @@
     "migrate:status": "tsx scripts/migrate.ts status",
     "migrate:up": "tsx scripts/migrate.ts up",
     "migrate:down": "tsx scripts/migrate.ts down",
-    "migrate:verify": "tsx scripts/migrate.ts verify"
+    "migrate:verify": "tsx scripts/migrate.ts verify",
+    "test:visual": "playwright test --config=playwright.visual.config.ts",
+    "test:visual:update": "playwright test --config=playwright.visual.config.ts --update-snapshots",
+    "release:check-plan": "tsx scripts/release-check-plan.ts",
+    "prepack": "node scripts/check-tracked-path-case.mjs"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.52.0",
@@ -133,5 +138,8 @@
     "solc": "0.8.28",
     "tailwindcss": "^3.4.0",
     "typescript": "^5"
+  },
+  "overrides": {
+    "axios": "1.20.0"
   }
 }

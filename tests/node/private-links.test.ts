@@ -57,19 +57,22 @@ function withLocalStorage(fn: () => void): void {
 
 test("rememberPrivateInviteKey ignores empty keys", () => {
   withLocalStorage(() => {
-    rememberPrivateInviteKey("claim-1", "");
-    assert.deepStrictEqual(getStoredPrivateInviteKey(), {});
+    rememberPrivateInviteKey(1, "");
+    assert.equal(getStoredPrivateInviteKey(1), "");
     assert.equal(globalThis.localStorage.getItem(STORAGE_KEY), null);
   });
 });
 
 test("rememberPrivateInviteKey round trips through localStorage", () => {
   withLocalStorage(() => {
-    rememberPrivateInviteKey("claim-1", "abc123");
-    rememberPrivateInviteKey("claim-2", "def456");
-    assert.deepStrictEqual(getStoredPrivateInviteKey(), {
-      "claim-1": "abc123",
-      "claim-2": "def456",
+    rememberPrivateInviteKey(1, "abc123");
+    rememberPrivateInviteKey(2, "def456");
+    assert.equal(getStoredPrivateInviteKey(1), "abc123");
+    assert.equal(getStoredPrivateInviteKey(2), "def456");
+    assert.equal(getStoredPrivateInviteKey(3), "");
+    assert.deepStrictEqual(JSON.parse(globalThis.localStorage.getItem(STORAGE_KEY) ?? "{}"), {
+      "1": "abc123",
+      "2": "def456",
     });
   });
 });
@@ -77,11 +80,11 @@ test("rememberPrivateInviteKey round trips through localStorage", () => {
 test("getStoredPrivateInviteKey returns empty map for corrupted JSON", () => {
   withLocalStorage(() => {
     globalThis.localStorage.setItem(STORAGE_KEY, "{not valid json");
-    assert.deepStrictEqual(getStoredPrivateInviteKey(), {});
+    assert.equal(getStoredPrivateInviteKey(1), "");
   });
 });
 
 test("generatePrivateInviteKey returns 32 hex characters", () => {
   const key = generatePrivateInviteKey();
-  assert.matches(key, /^[0-9a-f]{32}$/);
+  assert.match(key, /^[0-9a-f]{32}$/);
 });

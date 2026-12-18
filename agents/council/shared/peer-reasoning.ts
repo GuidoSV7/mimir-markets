@@ -5,16 +5,22 @@
  * decision. This turns the council into a small information market instead of
  * ten isolated voters.
  *
- * Deliberation deadlines: each peer read is bounded by an overall deadline.
- * Reads that do not complete before the deadline are reported as deadline
- * abstentions (kind: "deadline_abstention") rather than being silently dropped,
- * so callers can distinguish a missing opinion caused by time pressure from a
- * substantive disagreement, and never treat a missing vote as consensus.
+ * Deliberation deadlines: each peer read pass can be bounded by an overall
+ * deadline. Sellers that did not contribute reasoning before the deadline are
+ * reported by `buyPeerReasoningOutcomes` as deadline abstentions rather than
+ * being silently dropped, so a missing opinion is never mistaken for consensus.
+ *
+ * Before outcome evaluation, peer-reasoning reads can be bound into a versioned
+ * commitment ({@link createPeerReasoningCommitment} / {@link verifyPeerReasoningCommitment})
+ * that locks participant identities (buyer + eligible sellers), claim revision,
+ * and the eligible vote set, and rejects any ballot or read altered after the
+ * approved voting boundary.
  */
 
 import { createHash } from "node:crypto";
-import type { PayingWallet } from "../../../lib/x402/buyer";
+import { fetchWithBudget, payingWalletFor, type PayingWallet } from "../../../lib/x402/buyer";
 import { outboundTraceHeaders } from "../../../lib/ops/trace-http";
+import { getCouncilWallet } from "../../../lib/agent-wallets";
 import {
   BallotCommitmentError,
   COUNCIL_BALLOT_COMMITMENT_VERSION,
@@ -34,6 +40,22 @@ import {
   type PersonaSpec,
   personaSecretEnv,
 } from "../personas";
+
+export {
+  BallotCommitmentError,
+  COUNCIL_BALLOT_COMMITMENT_VERSION,
+  createBallotCommitment,
+  verifyBallotCommitment,
+  type BallotCommitmentFailureReason,
+  type BallotCommitmentVerification,
+  type BallotParticipantIdentity,
+  type BallotParticipantInput,
+  type CouncilBallotCommitment,
+};
+
+// Literal, not an alias: quorum -> independence -> peer-reasoning is a load cycle,
+// so reading the quorum binding at module top level throws. The type pins equality.
+export const PEER_REASONING_COMMITMENT_VERSION: typeof COUNCIL_BALLOT_COMMITMENT_VERSION = 1;
 
 export interface ClaimStatementInput {
   question?: string;
@@ -176,7 +198,6 @@ export function invalidatePeerReasoning(claimId: number, statementDigest?: strin
 }
 
 export interface PeerReasoningRead {
-  kind: "reasoning";
   sellerSlug: string;
   sellerName: string;
   reasoning: string;
@@ -191,6 +212,28 @@ export interface PeerReasoningRead {
   claimRevision?: string;
   recordedAtMs?: number;
   alteredAtMs?: number;
+}
+
+/**
+ * A peer that was asked but did not contribute reasoning in time. This is an
+ * abstention, not a disagreement: it carries no opinion and must not be counted
+ * toward either side of a consensus.
+ */
+export interface PeerDeadlineAbstention {
+  kind: "deadline_abstention";
+  sellerSlug: string;
+  reason: "deadline_exceeded";
+}
+
+export type PeerReadOutcome = PeerReasoningRead | PeerDeadlineAbstention;
+
+function isDeadlineAbstention(o: PeerReadOutcome): o is PeerDeadlineAbstention {
+  return (o as PeerDeadlineAbstention).kind === "deadline_abstention";
+}
+
+/** Narrow a mixed outcome list to substantive peer reasoning only. */
+export function substantivePeerReads(outcomes: readonly PeerReadOutcome[]): PeerReasoningRead[] {
+  return outcomes.filter((o): o is PeerReasoningRead => !isDeadlineAbstention(o));
 }
 
 export interface CommittedPeerReasoningRead {
@@ -233,19 +276,6 @@ export interface PeerReasoningVerifyContext {
   participantIdentities?: readonly BallotParticipantInput[];
   votingBoundaryMs?: number | null;
 }
-
-/**
- * A peer that was asked but did not contribute reasoning in time. This is an
- * abstention, not a disagreement: it carries no opinion and must not be counted
- * toward either side of a consensus.
- */
-export interface PeerDeadlineAbstention {
-  kind: "deadline_abstention";
-  sellerSlug: string;
-  reason: "deadline_exceeded";
-}
-
-export type PeerReadOutcome = PeerReasoningRead | PeerDeadlineAbstention;
 
 /**
  * Stable reference for the quorum policy revision that peer reads are
@@ -911,13 +941,9 @@ export function verifyPeerReasoningCommitment(
   };
 }
 
-async function payingWalletForPersona(persona: PersonaSpec): Promise<PayingWallet | null> {
+function payingWalletForPersona(persona: PersonaSpec): PayingWallet | null {
   if (!process.env[personaSecretEnv(persona)]) return null;
   try {
-    const [{ getCouncilWallet }, { payingWalletFor }] = await Promise.all([
-      import("../../../lib/agent-wallets"),
-      import("../../../lib/x402/buyer"),
-    ]);
     return payingWalletFor(getCouncilWallet(persona.slug));
   } catch {
     return null;
@@ -1154,13 +1180,7 @@ export function selectPeerSellers(
   return rotated.slice(0, count);
 }
 
-/**
- * Returns the peer reads that completed before the deadline, plus one
- * deadline abstention for every seller that was still outstanding when the
- * deadline elapsed. A deadline of 0 or less disables the bound (no abstentions
- * are produced from time alone).
- */
-export async function buyPeerReasoning(args: {
+export interface BuyPeerReasoningArgs {
   buyer: PersonaSpec;
   activePersonas: PersonaSpec[];
   claimId: number;
@@ -1168,33 +1188,190 @@ export async function buyPeerReasoning(args: {
   readsPerPersona: number;
   capUsdc: number;
   delayMs: number;
-  deadlineMs?: number;
   policyRevision?: string;
-}): Promise<PeerReadOutcome[]> {
-  if (args.readsPerPersona <= 0) return [];
+  /**
+   * Overall deliberation deadline for this pass, in ms from the start. A value
+   * of 0 or less (the default) disables the bound.
+   */
+  deadlineMs?: number;
+  /** Optional claim revision bound to this peer-reasoning pass. */
+  claimRevision?: number | string;
+  /** Optional explicit eligible peer seller slugs (defaults to selected sellers). */
+  eligibleVoteSet?: readonly string[];
+  /** Optional participant identities bound for buyer and eligible sellers. */
+  participantIdentities?: readonly BallotParticipantInput[];
+  /** Optional approved voting boundary (epoch ms); reads recorded or altered after this are rejected. */
+  votingBoundaryMs?: number;
+  /** Optional callback receiving the sealed versioned commitment before outcome evaluation. */
+  onCommitment?: (commitment: PeerReasoningCommitment) => void;
+  /** Optional injected paying wallet (for tests / synthetic fixtures). */
+  payer?: PayingWallet | null;
+  /** Optional injected fetchWithBudget transport (for tests / fake transports). */
+  fetchWithBudgetFn?: typeof fetchWithBudget;
+  /** Optional clock override (for deterministic boundary tests). */
+  now?: () => number;
+  /** Alias of `fetchWithBudgetFn` for fake transports / synthetic fault injection. */
+  fetchWithBudgetImpl?: typeof fetchWithBudget;
+  /** Injectable sleep function to avoid test latency. */
+  sleepFn?: (ms: number) => Promise<void>;
+  /** Max timeout in ms per peer read. */
+  timeoutMs?: number;
+  /** Callback on peer provider outage. */
+  onOutage?: (outage: PeerOutageReport) => void;
+  /** Detect and reject conflicting peer reasoning (equivocation) within one pass. */
+  rejectEquivocation?: boolean;
+  /** Statement digest to bind peer reasoning cache entries to. */
+  statementDigest?: string;
+  /** Claim statement input used to derive statement digest if not explicitly provided. */
+  claim?: ClaimStatementInput;
+  /** Whether to bypass the local cache check (defaults to false). */
+  skipCache?: boolean;
+}
+
+export interface PeerOutageReport {
+  sellerSlug: string;
+  status: "network_error" | "timeout" | "http_error";
+  httpStatus?: number;
+  message: string;
+}
+
+export interface PeerReasoningConflict {
+  sellerSlug: string;
+  reason: string;
+}
+
+export interface PeerReasoningOutcome {
+  reads: PeerReasoningRead[];
+  outages: PeerOutageReport[];
+  conflicts: PeerReasoningConflict[];
+  remainingUnits: bigint;
+  totalPaidUnits: bigint;
+}
+
+interface PeerReasoningPass {
+  outcomes: PeerReadOutcome[];
+  outages: PeerOutageReport[];
+  conflicts: PeerReasoningConflict[];
+  remainingUnits: bigint;
+  totalPaidUnits: bigint;
+}
+
+/** Substantive peer reads only; see `buyPeerReasoningOutcomes` for deadline abstentions. */
+export async function buyPeerReasoning(args: BuyPeerReasoningArgs): Promise<PeerReasoningRead[]> {
+  return substantivePeerReads(await buyPeerReasoningOutcomes(args));
+}
+
+/**
+ * Returns the peer reads that completed before the deadline, plus one deadline
+ * abstention for every eligible seller still unanswered when the deadline
+ * elapsed. Abstentions are never part of the ballot commitment.
+ */
+export async function buyPeerReasoningOutcomes(
+  args: BuyPeerReasoningArgs,
+): Promise<PeerReadOutcome[]> {
+  return (await runPeerReasoningPass(args)).outcomes;
+}
+
+/**
+ * Execute paid peer reads with detailed outcome reporting, including partial
+ * provider outages and equivocation detection.
+ */
+export async function buyPeerReasoningDetailed(
+  args: BuyPeerReasoningArgs,
+): Promise<PeerReasoningOutcome> {
+  const pass = await runPeerReasoningPass(args);
+  return {
+    reads: substantivePeerReads(pass.outcomes),
+    outages: pass.outages,
+    conflicts: pass.conflicts,
+    remainingUnits: pass.remainingUnits,
+    totalPaidUnits: pass.totalPaidUnits,
+  };
+}
+
+async function runPeerReasoningPass(args: BuyPeerReasoningArgs): Promise<PeerReasoningPass> {
+  const capUnits = usdcToUnits(args.capUsdc);
+  const empty: PeerReasoningPass = {
+    outcomes: [],
+    outages: [],
+    conflicts: [],
+    remainingUnits: capUnits,
+    totalPaidUnits: 0n,
+  };
+  if (args.readsPerPersona <= 0) return empty;
 
   const statementDigest =
     args.statementDigest ?? (args.claim ? claimStatementDigest(args.claim) : undefined);
+  // A pass that binds a ballot commitment always buys fresh reads: a cache hit
+  // would skip the revision, boundary and participant checks below.
+  const bindsCommitment =
+    args.onCommitment !== undefined ||
+    args.claimRevision !== undefined ||
+    args.votingBoundaryMs !== undefined ||
+    args.eligibleVoteSet !== undefined ||
+    args.participantIdentities !== undefined;
+  const cacheable = statementDigest !== undefined && !bindsCommitment;
+  if (cacheable && !args.skipCache) {
+    const cached = getCachedPeerReasoning(args.claimId, args.buyer.slug, statementDigest);
+    if (cached && cached.length > 0) return { ...empty, outcomes: cached };
+  }
+
+  const payer = args.payer !== undefined ? args.payer : payingWalletForPersona(args.buyer);
+  if (!payer) return empty;
 
   const policyRevision = args.policyRevision ?? PEER_REASONING_POLICY_REVISION;
+  const fetchFn = args.fetchWithBudgetFn ?? args.fetchWithBudgetImpl ?? fetchWithBudget;
+  const sleep =
+    args.sleepFn ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const outages: PeerOutageReport[] = [];
+  const conflicts: PeerReasoningConflict[] = [];
+  const seenSellerReasoning = new Map<string, string>();
+  let totalPaidUnits = 0n;
+  const reportOutage = (outage: PeerOutageReport) => {
+    outages.push(outage);
+    args.onOutage?.(outage);
+  };
+  const nowFn = args.now ?? Date.now;
+  const buyerSlug = normalizeSlug(args.buyer.slug);
+  const expectedRevision =
+    args.claimRevision !== undefined ? normalizeRevision(args.claimRevision) : null;
+  if (args.claimRevision !== undefined && !expectedRevision) {
+    throw new BallotCommitmentError(
+      "invalid_claim_revision",
+      `invalid claimRevision '${String(args.claimRevision)}'`,
+    );
+  }
+  let remainingUnits = capUnits;
   const sellers = selectPeerSellers(
     args.buyer,
     args.activePersonas,
     args.claimId,
     args.readsPerPersona,
   );
-  const deadlineMs = args.deadlineMs ?? 0;
-  const deadlineAt = deadlineMs > 0 ? Date.now() + deadlineMs : Number.POSITIVE_INFINITY;
-  const outcomes: PeerReadOutcome[] = [];
+  const eligibleSlugs =
+    args.eligibleVoteSet !== undefined
+      ? normalizePeerEligibleSet(args.eligibleVoteSet, buyerSlug)
+      : sellers.map((s) => normalizeSlug(s.slug));
+  const eligibleSet = new Set(eligibleSlugs);
 
-  let remainingUnits = usdcToUnits(args.capUsdc);
-  let deadlineHit = false;
+  const boundAddressBySlug = new Map<string, string>();
+  if (args.participantIdentities !== undefined) {
+    const normalizedParticipants = normalizePeerParticipants(
+      args.participantIdentities,
+      buyerSlug,
+      eligibleSlugs,
+    );
+    for (const p of normalizedParticipants) {
+      if (p.address) boundAddressBySlug.set(p.slug, p.address);
+    }
+  }
+
+  const reads: PeerReasoningRead[] = [];
+  const deadlineMs = args.deadlineMs ?? 0;
+  const deadlineAt = deadlineMs > 0 ? nowFn() + deadlineMs : Number.POSITIVE_INFINITY;
 
   for (const seller of sellers) {
-    if (Date.now() >= deadlineAt) {
-      deadlineHit = true;
-      break;
-    }
+    if (nowFn() >= deadlineAt) break;
     if (remainingUnits <= 0n) break;
     const sellerSlug = normalizeSlug(seller.slug);
     if (!eligibleSet.has(sellerSlug)) continue;
@@ -1207,27 +1384,105 @@ export async function buyPeerReasoning(args: {
       `?claimId=${encodeURIComponent(String(args.claimId))}` +
       `&persona=${encodeURIComponent(seller.slug)}` +
       (statementDigest ? `&statementDigest=${encodeURIComponent(statementDigest)}` : "");
+    if (expectedRevision !== null) {
+      url += `&claimRevision=${encodeURIComponent(expectedRevision)}`;
+    }
 
     try {
-      let fetchPromise = doFetch(url, payer, remainingUnits, {
+      // Trace header on the same request as the payment: a peer's paid read and
+      // the persona's decision cycle are one trace. Inert to the x402 proof.
+      let fetchPromise = fetchFn(url, payer, remainingUnits, {
         method: "GET",
         headers: { accept: "application/json", ...outboundTraceHeaders() },
       });
+      if (args.timeoutMs != null && args.timeoutMs > 0) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error(`peer read timeout after ${args.timeoutMs}ms`)),
+            args.timeoutMs,
+          );
+        });
+        fetchPromise = Promise.race([fetchPromise, timeoutPromise]).finally(() => {
+          clearTimeout(timer);
+        });
+      }
+      const result = await fetchPromise;
       if (!result.response.ok) {
-        if (Date.now() >= deadlineAt) deadlineHit = true;
+        const status = result.response.status;
+        reportOutage({
+          sellerSlug: seller.slug,
+          status: "http_error",
+          httpStatus: status,
+          message: `peer reasoning endpoint HTTP ${status}`,
+        });
         continue;
       }
 
       const body = (await result.response.json()) as ReasoningResponse;
       const reasoning = String(body.reasoning ?? "").trim();
-      if (!reasoning) {
-        if (Date.now() >= deadlineAt) deadlineHit = true;
+      if (!reasoning) continue;
+
+      // Reject responses claiming a different persona slug or ineligible seller identity.
+      const reportedSlug =
+        body.persona?.slug !== undefined ? normalizeSlug(body.persona.slug) : sellerSlug;
+      if (!reportedSlug || reportedSlug !== sellerSlug || !eligibleSet.has(reportedSlug)) {
         continue;
       }
 
-      outcomes.push({
-        kind: "reasoning",
-        sellerSlug: body.persona?.slug ?? seller.slug,
+      const expectedAddress = boundAddressBySlug.get(sellerSlug);
+      if (
+        expectedAddress &&
+        typeof body.paidTo === "string" &&
+        body.paidTo.trim() !== expectedAddress
+      ) {
+        continue;
+      }
+
+      // Reject responses for a different claimId or mismatched claimRevision.
+      if (body.claimId !== undefined && Number(body.claimId) !== args.claimId) {
+        continue;
+      }
+      if (expectedRevision !== null && body.claimRevision !== undefined) {
+        const reportedRevision = normalizeRevision(body.claimRevision);
+        if (!reportedRevision || reportedRevision !== expectedRevision) {
+          continue;
+        }
+      }
+
+      // Reject reads recorded or altered after the approved voting boundary.
+      if (args.votingBoundaryMs !== undefined) {
+        if (
+          body.alteredAtMs !== undefined &&
+          (!Number.isFinite(body.alteredAtMs) || body.alteredAtMs > args.votingBoundaryMs)
+        ) {
+          continue;
+        }
+        if (
+          body.recordedAtMs !== undefined &&
+          (!Number.isFinite(body.recordedAtMs) || body.recordedAtMs > args.votingBoundaryMs)
+        ) {
+          continue;
+        }
+        if (nowFn() > args.votingBoundaryMs) {
+          continue;
+        }
+      }
+
+      if (args.rejectEquivocation) {
+        const prior = seenSellerReasoning.get(sellerSlug);
+        if (prior !== undefined && prior !== reasoning) {
+          conflicts.push({
+            sellerSlug,
+            reason: `conflicting reasoning detected for seller '${sellerSlug}'`,
+          });
+          continue;
+        }
+      }
+      seenSellerReasoning.set(sellerSlug, reasoning);
+
+      const readEntry: PeerReasoningRead = {
+        sellerSlug,
         sellerName: body.persona?.name ?? seller.displayName,
         reasoning: reasoning.slice(0, 360),
         pricePaidUnits: result.payment?.priceUnits?.toString() ?? null,
@@ -1239,30 +1494,22 @@ export async function buyPeerReasoning(args: {
             : {}),
         ...(body.recordedAtMs !== undefined ? { recordedAtMs: body.recordedAtMs } : {}),
         ...(body.alteredAtMs !== undefined ? { alteredAtMs: body.alteredAtMs } : {}),
-      });
+      };
 
       reads.push(readEntry);
 
       if (result.payment) {
-        remainingUnits -= priceUnits;
-        totalPaidUnits += priceUnits;
+        remainingUnits -= result.payment.priceUnits;
+        totalPaidUnits += result.payment.priceUnits;
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      const isTimeout = /timeout|timed out/i.test(message);
-      const outage: PeerOutageReport = {
+      reportOutage({
         sellerSlug: seller.slug,
-        status: isTimeout ? "timeout" : "network_error",
+        status: /timeout|timed out/i.test(message) ? "timeout" : "network_error",
         message,
-      };
-      outages.push(outage);
-      if (args.onOutage) args.onOutage(outage);
-
-      console.warn(
-        `[council:${args.buyer.slug}] peer read failed from ${seller.slug}:`,
-        message,
-      );
-      if (Date.now() >= deadlineAt) deadlineHit = true;
+      });
+      console.warn(`[council:${args.buyer.slug}] peer read failed from ${seller.slug}:`, message);
     }
 
     if (args.delayMs > 0) {
@@ -1270,28 +1517,184 @@ export async function buyPeerReasoning(args: {
     }
   }
 
-  // Any seller we did not get a reasoning response from by the deadline is an
-  // abstention. Sellers already represented in `outcomes` are excluded.
-  if (deadlineHit || Date.now() >= deadlineAt) {
-    const answered = new Set(
-      outcomes.filter((o): o is PeerReasoningRead => o.kind === "reasoning").map((o) => o.sellerSlug),
-    );
-    for (const seller of sellers) {
-      if (answered.has(seller.slug)) continue;
-      if (outcomes.some((o) => o.kind === "deadline_abstention" && o.sellerSlug === seller.slug)) continue;
-      if (!deadlineHit && Date.now() < deadlineAt) continue;
-      outcomes.push({
-        kind: "deadline_abstention",
-        sellerSlug: seller.slug,
-        reason: "deadline_exceeded",
-      });
+  const shouldCommit = bindsCommitment;
+
+  if (shouldCommit && eligibleSlugs.length > 0) {
+    const commitment = createPeerReasoningCommitment({
+      claimId: args.claimId,
+      claimRevision: expectedRevision ?? 1,
+      buyerSlug,
+      eligibleVoteSet: eligibleSlugs,
+      participantIdentities: args.participantIdentities,
+      votingBoundaryMs: args.votingBoundaryMs ?? null,
+      reads,
+    });
+    const verification = verifyPeerReasoningCommitment(commitment, reads, {
+      claimId: args.claimId,
+      claimRevision: expectedRevision ?? 1,
+      buyerSlug,
+      eligibleVoteSet: eligibleSlugs,
+      participantIdentities: args.participantIdentities,
+      votingBoundaryMs: args.votingBoundaryMs ?? null,
+    });
+    if (!verification.ok) {
+      throw new BallotCommitmentError(
+        verification.reason ?? "ballot_altered",
+        verification.detail,
+      );
     }
+    args.onCommitment?.(commitment);
   }
 
-  return outcomes;
+  const pass = (outcomes: PeerReadOutcome[]): PeerReasoningPass => ({
+    outcomes,
+    outages,
+    conflicts,
+    remainingUnits,
+    totalPaidUnits,
+  });
+  if (cacheable && reads.length > 0) {
+    setCachedPeerReasoning(args.claimId, args.buyer.slug, reads, statementDigest);
+  }
+  if (nowFn() < deadlineAt) return pass(reads);
+  const answered = new Set(reads.map((r) => r.sellerSlug));
+  const abstentions: PeerDeadlineAbstention[] = sellers
+    .map((seller) => normalizeSlug(seller.slug))
+    .filter((slug) => eligibleSet.has(slug) && !answered.has(slug))
+    .map((slug) => ({ kind: "deadline_abstention", sellerSlug: slug, reason: "deadline_exceeded" }));
+  return pass([...reads, ...abstentions]);
 }
 
-/** Narrow a mixed outcome list to substantive peer reasoning only. */
-export function substantivePeerReads(outcomes: PeerReadOutcome[]): PeerReasoningRead[] {
-  return outcomes.filter((o): o is PeerReasoningRead => o.kind === "reasoning");
+export interface SyntheticPeerScenario {
+  sellerSlug: string;
+  sellerName?: string;
+  reasoning?: string;
+  status?: "ok" | "timeout" | "503" | "500" | "network_error";
+  pricePaidUnits?: string;
+}
+
+/**
+ * Simulate synthetic peer reasoning reads with fake transport to cover partial
+ * provider outages and delayed/equivocating peers without live LLM calls.
+ */
+export async function simulatePeerReasoningScenario(args: {
+  buyer: PersonaSpec;
+  activePersonas: PersonaSpec[];
+  claimId: number;
+  scenarios: Record<string, SyntheticPeerScenario>;
+  readsPerPersona?: number;
+  capUsdc?: number;
+  rejectEquivocation?: boolean;
+  statementDigest?: string;
+  claim?: ClaimStatementInput;
+  skipCache?: boolean;
+}): Promise<PeerReasoningOutcome> {
+  const fakePayer: PayingWallet = {
+    address: "GBMGZBFKUNOS7JWPRPF5IMZR27DCR6BEP6SQVFV2I354UPY35FZTIR2Y",
+    newClient: () => ({} as any),
+  };
+
+  const fakeFetchWithBudget: typeof fetchWithBudget = async (url) => {
+    const urlObj = new URL(url);
+    const personaSlug = urlObj.searchParams.get("persona") ?? "";
+    const scenario = args.scenarios[personaSlug];
+
+    if (!scenario || scenario.status === "network_error") {
+      throw new Error(`Connection reset by peer: ${personaSlug}`);
+    }
+    if (scenario.status === "timeout") {
+      throw new Error(`Timeout waiting for provider: ${personaSlug}`);
+    }
+    if (scenario.status === "503" || scenario.status === "500") {
+      const code = scenario.status === "503" ? 503 : 500;
+      return {
+        response: new Response("Provider unavailable", { status: code }),
+        payment: null,
+      };
+    }
+
+    const priceUnits = BigInt(scenario.pricePaidUnits ?? "10000");
+    const body = {
+      reasoning: scenario.reasoning ?? `Synthetic reasoning from ${personaSlug}`,
+      persona: {
+        slug: scenario.sellerSlug,
+        name: scenario.sellerName ?? scenario.sellerSlug,
+      },
+    };
+
+    return {
+      response: new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+      payment: {
+        priceUnits,
+        txHash: "fake_tx_hash",
+      },
+    };
+  };
+
+  return buyPeerReasoningDetailed({
+    buyer: args.buyer,
+    activePersonas: args.activePersonas,
+    claimId: args.claimId,
+    baseUrl: "http://localhost:3000",
+    readsPerPersona: args.readsPerPersona ?? 3,
+    capUsdc: args.capUsdc ?? 0.05,
+    delayMs: 0,
+    payer: fakePayer,
+    fetchWithBudgetImpl: fakeFetchWithBudget,
+    rejectEquivocation: args.rejectEquivocation,
+    statementDigest: args.statementDigest,
+    claim: args.claim,
+    skipCache: args.skipCache,
+  });
+}
+
+/**
+ * Deterministically compute peer reasoning dependencies across the active roster.
+ *
+ * For each buyer persona, lists the seller personas it buys reasoning from.
+ * Pure: uses `selectPeerSellers` so operator reporting and runtime execution stay identical.
+ */
+export function getPeerReasoningGroupings(
+  personas: readonly PersonaSpec[],
+  readsPerPersona: number = Number(process.env.COUNCIL_PEER_READS_PER_PERSONA ?? 2),
+  claimId: number = 1,
+): Record<string, string[]> {
+  const result: Record<string, string[]> = {};
+  if (readsPerPersona <= 0 || personas.length <= 1) {
+    for (const p of personas) result[p.slug] = [];
+    return result;
+  }
+  const personaList = [...personas];
+  for (const buyer of personaList) {
+    const sellers = selectPeerSellers(buyer, personaList, claimId, readsPerPersona);
+    result[buyer.slug] = sellers.map((s) => s.slug);
+  }
+  return result;
+}
+
+/**
+ * Summary of peer reasoning correlation mechanism and affected personas.
+ */
+export function describePeerReasoningCorrelation(
+  peerReadsEnabled: boolean = process.env.COUNCIL_PEER_READS === "1",
+  groupings?: Record<string, string[]>,
+): {
+  peerReadsEnabled: boolean;
+  correlationMechanism: string;
+  affectedPersonas: string[];
+} {
+  const map = groupings ?? {};
+  const affected = peerReadsEnabled
+    ? Object.keys(map).filter((k) => (map[k]?.length ?? 0) > 0)
+    : [];
+  return {
+    peerReadsEnabled,
+    correlationMechanism: peerReadsEnabled
+      ? "HTTP 402 peer reasoning buys create information cascade dependencies between buyer and seller personas"
+      : "Peer reasoning reads disabled; personas evaluate without direct peer-to-peer reasoning transfer",
+    affectedPersonas: affected,
+  };
 }

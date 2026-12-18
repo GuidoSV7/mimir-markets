@@ -6,10 +6,15 @@
  * here can move funds, and requiring a signature to read your own queue would buy
  * privacy that the chain does not offer anyway.
  *
+ * Monetary fields (`memberStakeAtomic`, `mirrorAmountAtomic`) are returned as
+ * exact 7-decimal atomic USDC base-10 integer strings; consumers apply display
+ * formatting at the UI boundary.
+ *
  * Response shape:
  *  - `mirrors`        — pending mirrors computed from available sources
+ *  - `ineligible`     — suggestions no longer actionable, each with a reason
  *  - `following`      — basket IDs the subscriber follows (empty if unavailable)
- *  - `status`         — `"no_subscriptions" | "complete" | "incomplete"`
+ *  - `status`         — `"invalid_subscriber" | "no_subscriptions" | "complete" | "incomplete"`
  *  - `complete`       — `true` when every required source succeeded
  *  - `failureSummary` — bounded failure summary when `complete === false`, else `null`
  */
@@ -19,7 +24,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { apiError } from "@/lib/api/errors";
 import { clientIpFrom } from "@/lib/api/origin";
 import { authorizeRequest } from "@/lib/api/policy";
-import { pendingMirrorQueueFor } from "@/lib/server/mirror-queue";
+import { pendingMirrorQueueFor, previewFollowerMirror, previewFollowerMirrors } from "@/lib/server/mirror-queue";
 import { parseAddressParam } from "@/lib/server/api-validation";
 
 export const dynamic = "force-dynamic";
@@ -44,16 +49,39 @@ export async function GET(req: NextRequest) {
     return NextResponse.json(err.body, { status: err.status });
   }
 
+  if (rawClaimId) {
+    const claimId = Number.parseInt(rawClaimId, 10);
+    if (!Number.isFinite(claimId)) {
+      const err = apiError("invalid_request", "claimId must be a valid integer");
+      return NextResponse.json(err.body, { status: err.status });
+    }
+    const preview = await previewFollowerMirror({ subscriber, claimId }).catch(() => null);
+    return NextResponse.json(
+      { preview },
+      { headers: { "cache-control": "no-store" } },
+    );
+  }
+
   const result = await pendingMirrorQueueFor(subscriber);
+  const body = {
+    mirrors: result.mirrors,
+    ineligible: result.ineligible,
+    following: result.following,
+    status: result.status,
+    complete: result.complete,
+    failureSummary: result.failureSummary,
+  };
+
+  if (includePreviews) {
+    const previews = await previewFollowerMirrors({ subscriber }).catch(() => []);
+    return NextResponse.json(
+      { ...body, previews },
+      { headers: { "cache-control": "no-store" } },
+    );
+  }
 
   return NextResponse.json(
-    {
-      mirrors: result.mirrors,
-      following: result.following,
-      status: result.status,
-      complete: result.complete,
-      failureSummary: result.failureSummary,
-    },
+    body,
     { headers: { "cache-control": "no-store" } },
   );
 }

@@ -40,14 +40,23 @@ function withEnv<T>(
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;
   }
-  try {
-    return fn();
-  } finally {
+  const restore = () => {
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
+  };
+  let result: T;
+  try {
+    result = fn();
+  } catch (error) {
+    restore();
+    throw error;
   }
+  // Async bodies keep the env until they settle.
+  if (result instanceof Promise) return result.finally(restore) as T;
+  restore();
+  return result;
 }
 
 beforeEach(() => {
@@ -191,9 +200,9 @@ test("PASS_SECRET keeps working with a short value outside production", () => {
 
 // ── Call site: CRON_SECRET (internal worker tier) ─────────────────────────────
 
-test("the worker tier refuses a weak CRON_SECRET in production, naming it", () => {
-  withEnv({ NODE_ENV: "production" }, () => {
-    const result = authorizeRequest(
+test("the worker tier refuses a weak CRON_SECRET in production, naming it", async () => {
+  await withEnv({ NODE_ENV: "production" }, async () => {
+    const result = await authorizeRequest(
       "internal_worker",
       {
         route: "/api/cron/sync",
@@ -210,9 +219,9 @@ test("the worker tier refuses a weak CRON_SECRET in production, naming it", () =
   });
 });
 
-test("the worker tier keeps accepting a short CRON_SECRET outside production", () => {
-  withEnv({ NODE_ENV: "test" }, () => {
-    const result = authorizeRequest(
+test("the worker tier keeps accepting a short CRON_SECRET outside production", async () => {
+  await withEnv({ NODE_ENV: "test" }, async () => {
+    const result = await authorizeRequest(
       "internal_worker",
       {
         route: "/api/cron/sync",
@@ -229,9 +238,9 @@ test("the worker tier keeps accepting a short CRON_SECRET outside production", (
   });
 });
 
-test("a strong CRON_SECRET passes the strength gate in production", () => {
-  withEnv({ NODE_ENV: "production" }, () => {
-    const result = authorizeRequest(
+test("a strong CRON_SECRET passes the strength gate in production", async () => {
+  await withEnv({ NODE_ENV: "production" }, async () => {
+    const result = await authorizeRequest(
       "internal_worker",
       {
         route: "/api/cron/sync",
@@ -244,10 +253,10 @@ test("a strong CRON_SECRET passes the strength gate in production", () => {
   });
 });
 
-test("a weak CRON_SECRET still refuses a wrong presented value", () => {
+test("a weak CRON_SECRET still refuses a wrong presented value", async () => {
   // Strength validation must not become a bypass: the comparison still runs.
-  withEnv({ NODE_ENV: "test" }, () => {
-    const result = authorizeRequest(
+  await withEnv({ NODE_ENV: "test" }, async () => {
+    const result = await authorizeRequest(
       "internal_worker",
       {
         route: "/api/cron/sync",

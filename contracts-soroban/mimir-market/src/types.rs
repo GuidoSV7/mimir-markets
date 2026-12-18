@@ -1,11 +1,20 @@
 //! Value types for the Mimir market. Mirrors the structs and enums of
 //! `contracts/MimirV2.sol`.
 
-use soroban_sdk::{contracterror, contracttype, Address, BytesN, String, Vec};
+use soroban_sdk::{contracterror, contracttype, Address, BytesN, String, Symbol, Vec};
 
 // ── Limits (mirror MimirV2.sol) ──────────────────────────────────────────────
 
 pub const MAX_CHALLENGERS: u32 = 100;
+
+/// Maximum number of transitions returned by one `get_claim_history` page.
+///
+/// Each transition is its own persistent entry
+/// (`DataKey::ClaimHistoryEntry(claim_id, seq)`), so a page opens at most this
+/// many entries plus the claim's history head, whatever the number of
+/// challengers. Matches [`MAX_BATCH_SIZE`] so one simulated read stays inside
+/// the same footprint budget as a batch claim read.
+pub const MAX_HISTORY_PAGE_SIZE: u32 = 50;
 
 /// Maximum number of claim ids accepted by `get_claims_batch` in a single call.
 ///
@@ -19,15 +28,6 @@ pub const MAX_CHALLENGERS: u32 = 100;
 /// is NOT read by this function, which deliberately keeps the footprint O(n) in
 /// ids rather than O(n × roster-size).
 pub const MAX_BATCH_SIZE: u32 = 50;
-
-/// Maximum number of transitions returned by one `get_claim_history` page.
-///
-/// Each transition is its own persistent entry
-/// (`DataKey::ClaimHistoryEntry(claim_id, seq)`), so a page opens at most this
-/// many entries plus the claim's history head, whatever the number of
-/// challengers. Matches [`MAX_BATCH_SIZE`] so one simulated read stays inside
-/// the same footprint budget as a batch claim read.
-pub const MAX_HISTORY_PAGE_SIZE: u32 = 50;
 
 /// Decimals of the escrow token. A Stellar Asset Contract exposes every classic
 /// asset, Circle's USDC included, with exactly 7.
@@ -284,6 +284,49 @@ pub struct FeeLiabilitySummary {
     pub total_withdrawable: i128,
 }
 
+/// Current schema version returned by `get_fee_policy_compatibility`.
+pub const FEE_POLICY_COMPAT_VERSION: u32 = 1;
+
+/// Hard upper bound on the number of field identifiers returned in
+/// `FeePolicyCompatibility::supported_fields`.
+pub const FEE_POLICY_COMPAT_MAX_FIELDS: u32 = 5;
+
+/// Rounding semantics applied by `fees::quote_fees` and `fees::apply_fees`.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FeeRoundingMode {
+    /// Each fee leg is `floor(profit * bps / BPS_DIVISOR)` computed
+    /// independently; the fractional remainder stays with the participant
+    /// (`owed = gross - fees_taken`), so principal is never reduced and fee
+    /// rounding leaves no dust in escrow.
+    FloorPerLegParticipantRemainder = 0,
+}
+
+/// Bounded fee-policy compatibility descriptor for generated clients.
+///
+/// Returned by `get_fee_policy_compatibility` in O(1) instance storage reads so
+/// generated clients and indexers can verify supported policy fields, hard
+/// caps, timelock, escrow scale, rounding semantics, and live/pending policy
+/// revision without mutating state.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeePolicyCompatibility {
+    pub schema_version: u32,
+    pub supported_fields: Vec<Symbol>,
+    pub max_total_fee_bps: u32,
+    pub bps_divisor: i128,
+    pub fee_timelock_seconds: u64,
+    pub usdc_decimals: u32,
+    pub min_stake: i128,
+    pub rounding_mode: FeeRoundingMode,
+    pub profit_only: bool,
+    pub pull_based_payouts: bool,
+    pub exact_usdc_escrow: bool,
+    pub current_revision: u64,
+    pub current_total_fee_bps: u32,
+    pub has_pending_policy: bool,
+}
+
 // ── Claim ────────────────────────────────────────────────────────────────────
 
 #[contracttype]
@@ -336,19 +379,15 @@ pub struct Claim {
     /// How many challengers have pulled their settlement. The last one absorbs
     /// whatever `remaining_escrow` is left, so truncation dust is never stranded.
     pub challenger_claims: u32,
-    /// Monotonic revision of this claim, starting at 1 on creation. Mutations
-    /// that finalise a lifecycle transition bump it so a reviewer can detect a
-    /// stale view before submitting the next mutation.
-    pub revision: u32,
     pub created_at: u64,
-    /// Monotonic revision of this claim's stored state. Creation starts at 1
-    /// and every successful lifecycle mutation increments it, so a reviewer can
-    /// pin an expected revision before submitting a guarded change.
-    pub revision: u32,
     pub evidence_hash: Option<BytesN<32>>,
     pub context_hash: BytesN<32>,
     pub market: MarketConfig,
     pub fees: FeeSnapshot,
+    /// Monotonic revision of this claim's stored state. Creation starts at 1
+    /// and every successful lifecycle mutation increments it, so a reviewer can
+    /// pin an expected revision before submitting a guarded change.
+    pub revision: u32,
 }
 
 /// Canonical export of the fields that define what a claim asks.
@@ -444,6 +483,153 @@ pub struct ClaimPreflight {
     pub missing_reasons: Vec<PreflightReason>,
 }
 
+// ── View return shapes ───────────────────────────────────────────────────────
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClaimFeeView {
+    pub platform_fee_bps: u32,
+    pub agent_owner_fee_bps: u32,
+    pub platform_recipient: Option<Address>,
+    pub agent_owner_recipient: Option<Address>,
+    pub context_hash: BytesN<32>,
+}
+
+/// What a challenger would receive from `claim_challenger_payout`, without
+/// performing it.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PayoutQuote {
+    pub gross: i128,
+    pub fee: i128,
+    pub net: i128,
+    pub claimed: bool,
+}
+
+/// Versioned preview envelope. The legacy PayoutQuote encoding stays unchanged.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VersionedPayoutQuote {
+    pub rounding_policy_version: u32,
+    pub quote: PayoutQuote,
+}
+
+/// A paginated window into a claim's challenger roster.
+///
+/// `items` holds up to `limit` entries starting at `offset`.  
+/// `total` is the total roster length so callers can tell when they have read
+/// the last page without fetching an extra empty one.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChallengerPage {
+    /// The slice of challengers for this page.
+    pub items: soroban_sdk::Vec<Challenger>,
+    /// Roster position of the first item returned (mirrors the caller's
+    /// `offset` argument for safe cursor book-keeping).
+    pub offset: u32,
+    /// Total number of challengers in this claim (not just this page).
+    pub total: u32,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlatformStats {
+    pub total_claims: u64,
+    pub resolved: u64,
+    pub balance: i128,
+    pub fees_accrued: i128,
+    pub fees_claimed: i128,
+}
+
+/// Version of the [`ContractLimits`] response shape.
+pub const LIMITS_VERSION_V1: u32 = 1;
+
+/// Bounded, versioned snapshot of the contract's resource and policy limits,
+/// so clients can read them instead of probing live calls for failures.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContractLimits {
+    pub version: u32,
+    pub max_challengers: u32,
+    pub max_batch_size: u32,
+    pub max_invite_key_bytes: u32,
+    pub max_metadata_bytes: u32,
+    pub max_claim_metadata_bytes: u32,
+    pub max_total_fee_bps: u32,
+    pub fee_timelock_seconds: u64,
+    pub oracle_timelock_seconds: u64,
+}
+
+// ── Resolution expiration policy ─────────────────────────────────────────────
+
+/// Read-only descriptor of the currently approved oracle resolution and claim
+/// expiration policy enforced on chain.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolutionExpirationPolicy {
+    /// Whether active claims can only be resolved by the configured oracle.
+    pub oracle_only_resolution: bool,
+    /// Anti-sniping buffer (seconds) before `deadline` during which new
+    /// challenges are rejected (`CHALLENGE_LOCK_SECONDS`).
+    pub challenge_lock_seconds: u64,
+    /// Timelock delay (seconds) for rotating the oracle (`ORACLE_TIMELOCK_SECONDS`).
+    pub oracle_timelock_seconds: u64,
+    /// Post-deadline resolution expiration window in seconds.
+    /// `0` indicates no post-deadline expiry / no permissionless timeout
+    /// fallback for active claims; oracle resolution remains authoritative.
+    pub resolution_expiry_seconds: u64,
+    /// Whether an unchallenged `Open` claim at or after `deadline` can be
+    /// permissionlessly cancelled via `transition_deadline` with full creator
+    /// refund.
+    pub open_claim_expiry_cancels: bool,
+    /// Whether an `Active` claim auto-expires or refunds without oracle
+    /// resolution.
+    pub active_claim_auto_expires: bool,
+    /// Currently supported on-chain verdict encoding version (`VERDICT_VERSION_V1`).
+    pub verdict_version: u32,
+    /// Maximum valid oracle confidence score (`MAX_CONFIDENCE`, 0..=100).
+    pub max_confidence: u32,
+}
+
+/// Completeness and aggregate liability for a payout preview across claim history.
+///
+/// When claim history is read across a paginated window, truncated slice, or
+/// sparse set of IDs, the preview aggregates liabilities across observed claims
+/// while explicitly reporting whether all observations were accounted for.
+///
+/// Invariant: `verified_total_liability` is `Some(amount)` ONLY when
+/// `is_complete` is true (`missing_observations == 0` and not truncated).
+/// An incomplete aggregate is NEVER presented as a verified total liability.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PayoutPreview {
+    /// Aggregate liability computed across all observed claims in the window/slice.
+    pub aggregate_liability: i128,
+    /// Verified total liability across full claim history. Populated (`Some`)
+    /// ONLY when the preview is complete (no truncation, no missing observations).
+    /// `None` when the preview is incomplete so an incomplete aggregate is never
+    /// presented as a verified total liability.
+    pub verified_total_liability: Option<i128>,
+    /// Aggregate gross payouts across observed claims.
+    pub aggregate_gross: i128,
+    /// Aggregate fees across observed claims.
+    pub aggregate_fees: i128,
+    /// Aggregate net payouts across observed claims.
+    pub aggregate_net: i128,
+    /// Number of claims successfully observed and included in this preview.
+    pub observed_count: u32,
+    /// Total number of claims in the creator's history or requested scope.
+    pub total_claims: u32,
+    /// Number of unobserved claims (either truncated beyond the window or
+    /// missing from storage). Marked explicitly so callers can detect omissions.
+    pub missing_observations: u32,
+    /// True if the history slice was truncated by offset or limit.
+    pub is_truncated: bool,
+    /// True ONLY if all claims in history were observed and accounted for.
+    pub is_complete: bool,
+}
+
+
 // ── Claim history (#781) ─────────────────────────────────────────────────────
 
 /// What a recorded claim transition did.
@@ -531,102 +717,6 @@ pub struct ClaimHistoryPage {
     pub missing_seq: Option<u32>,
 }
 
-// ── View return shapes ───────────────────────────────────────────────────────
-
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ClaimFeeView {
-    pub platform_fee_bps: u32,
-    pub agent_owner_fee_bps: u32,
-    pub platform_recipient: Option<Address>,
-    pub agent_owner_recipient: Option<Address>,
-    pub context_hash: BytesN<32>,
-}
-
-/// What a challenger would receive from `claim_challenger_payout`, without
-/// performing it.
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PayoutQuote {
-    pub gross: i128,
-    pub fee: i128,
-    pub net: i128,
-    pub claimed: bool,
-}
-
-/// Versioned preview envelope. The legacy PayoutQuote encoding stays unchanged.
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct VersionedPayoutQuote {
-    pub rounding_policy_version: u32,
-    pub quote: PayoutQuote,
-}
-
-/// A paginated window into a claim's challenger roster.
-///
-/// `items` holds up to `limit` entries starting at `offset`.  
-/// `total` is the total roster length so callers can tell when they have read
-/// the last page without fetching an extra empty one.
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ChallengerPage {
-    /// The slice of challengers for this page.
-    pub items: soroban_sdk::Vec<Challenger>,
-    /// Roster position of the first item returned (mirrors the caller's
-    /// `offset` argument for safe cursor book-keeping).
-    pub offset: u32,
-    /// Total number of challengers in this claim (not just this page).
-    pub total: u32,
-}
-
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PlatformStats {
-    pub total_claims: u64,
-    pub resolved: u64,
-    pub balance: i128,
-    pub fees_accrued: i128,
-    pub fees_claimed: i128,
-}
-
-/// Completeness and aggregate liability for a payout preview across claim history.
-///
-/// When claim history is read across a paginated window, truncated slice, or
-/// sparse set of IDs, the preview aggregates liabilities across observed claims
-/// while explicitly reporting whether all observations were accounted for.
-///
-/// Invariant: `verified_total_liability` is `Some(amount)` ONLY when
-/// `is_complete` is true (`missing_observations == 0` and not truncated).
-/// An incomplete aggregate is NEVER presented as a verified total liability.
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PayoutPreview {
-    /// Aggregate liability computed across all observed claims in the window/slice.
-    pub aggregate_liability: i128,
-    /// Verified total liability across full claim history. Populated (`Some`)
-    /// ONLY when the preview is complete (no truncation, no missing observations).
-    /// `None` when the preview is incomplete so an incomplete aggregate is never
-    /// presented as a verified total liability.
-    pub verified_total_liability: Option<i128>,
-    /// Aggregate gross payouts across observed claims.
-    pub aggregate_gross: i128,
-    /// Aggregate fees across observed claims.
-    pub aggregate_fees: i128,
-    /// Aggregate net payouts across observed claims.
-    pub aggregate_net: i128,
-    /// Number of claims successfully observed and included in this preview.
-    pub observed_count: u32,
-    /// Total number of claims in the creator's history or requested scope.
-    pub total_claims: u32,
-    /// Number of unobserved claims (either truncated beyond the window or
-    /// missing from storage). Marked explicitly so callers can detect omissions.
-    pub missing_observations: u32,
-    /// True if the history slice was truncated by offset or limit.
-    pub is_truncated: bool,
-    /// True ONLY if all claims in history were observed and accounted for.
-    pub is_complete: bool,
-}
-
 // ── Errors ───────────────────────────────────────────────────────────────────
 
 #[contracterror]
@@ -703,6 +793,17 @@ pub enum Error {
     /// in). The write is refused so the contract never records an impossible
     /// state.
     ConservationViolation = 47,
-    /// New claims, challenges and resolutions are blocked while paused.
-    Paused = 48,
+    /// A queued fee-policy change was approved against a revision that is no
+    /// longer the active policy. The stale change is rejected and the active
+    /// policy and all balances are left untouched.
+    StaleFeePolicyRevision = 48,
+    /// An ownership or governance action was refused while the market is
+    /// paused, so pause cannot be used to strand already-committed funds.
+    Paused = 49,
+    /// `get_claim_history` was asked for more than `MAX_HISTORY_PAGE_SIZE`
+    /// transitions in one page. Refused before any storage is read.
+    HistoryPageTooLarge = 50,
+    /// The required payout rounding policy is unsupported. Use a supported
+    /// preview version before submitting a pull; no funds or state are changed.
+    UnsupportedRoundingPolicyVersion = 51,
 }

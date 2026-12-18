@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { useLocale, useTranslations } from "next-intl";
-import Link from "next/link";
+import { Link } from "@/i18n/navigation";
 import type { VSData } from "@/lib/contract";
 import { useWallet } from "@/lib/wallet";
 import { useXmtp } from "@/lib/xmtp/XmtpProvider";

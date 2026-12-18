@@ -46,6 +46,11 @@ import {
   statusFor,
   type ApiErrorCode,
 } from "@/lib/api/errors";
+import {
+  CAPABILITIES_CACHE_CONTROL,
+  CAPABILITIES_ROUTE,
+  buildCapabilityDocument,
+} from "@/lib/api/capabilities";
 import { apiRecoveryActionSchema } from "@/lib/api/schema";
 import { TIER_POLICIES } from "@/lib/api/policy";
 import { DEFAULT_RULES } from "@/lib/api/rate-limit";
@@ -742,6 +747,11 @@ export function buildPublicApiSchemas(): Record<string, Record<string, unknown>>
       points: { type: "array", items: PnlPointSchema },
       settled: { type: "integer", minimum: 0, description: "Total number of settled markets for this address." },
       cache: VSCacheFreshness,
+      state: {
+        type: "string",
+        enum: ["available", "unavailable", "insufficient-history"],
+        description: "Explicit performance state without inventing zero returns: available when settled history exists, insufficient-history when no settled samples exist, unavailable when data could not be validated.",
+      },
       coverage: PerformanceObservationCoverageSchema,
     },
   };

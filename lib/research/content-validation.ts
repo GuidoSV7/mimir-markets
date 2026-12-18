@@ -114,6 +114,15 @@ export interface FetchSuccess {
   policyRevision?: string;
 }
 
+import {
+  checkDomainPolicy,
+  checkRedirectHopPolicy,
+  checkUrl,
+  domainPolicyFromEnv,
+  type DomainPolicy,
+  type SsrfReason,
+} from "./ssrf";
+
 // ── Validity states ───────────────────────────────────────────────────────────
 
 /**
@@ -246,6 +255,10 @@ export interface ContentValidationResult {
   usable: boolean;
   /** Content-validation policy revision applied to this decision. */
   policyRevision?: string;
+  /**
+   * Offline redirect policy diagnostics for the captured redirect chain.
+   */
+  redirectDiagnostics?: RedirectPolicyDiagnostics;
 }
 
 // ── Validation options ────────────────────────────────────────────────────────
@@ -286,6 +299,12 @@ export interface ContentValidationOpts {
   hashFn?: (input: string) => string;
   /** Expected content-validation policy revision. Defaults to active revision. */
   policyRevision?: string;
+  /** Domain policy for offline redirect diagnostics. Defaults to domainPolicyFromEnv(). */
+  policy?: DomainPolicy;
+  /** Maximum redirect hops permitted for offline diagnostics. */
+  maxRedirects?: number;
+  /** Explicitly enforce redirect policy even in default/non-strict mode. */
+  enforceRedirectPolicy?: boolean;
 }
 
 // ── Patterns ──────────────────────────────────────────────────────────────────
@@ -744,11 +763,34 @@ export function validateResearchContent(
     reason: string,
     privacyFindings: PrivacyFinding[],
     usable: boolean,
+    redirectDiagnostics?: RedirectPolicyDiagnostics,
   ): ContentValidationResult =>
-    result(state, reason, privacyFindings, usable, activeRevision);
+    result(state, reason, privacyFindings, usable, redirectDiagnostics, activeRevision);
 
   try {
     const hashFn = opts.hashFn ?? sha256Hex;
+
+    // ── 0. Offline redirect policy diagnostics ────────────────────────────────
+    const redirectDiagnostics = diagnoseRedirectPolicy(
+      success.redirectChain && success.redirectChain.length > 0
+        ? success.redirectChain
+        : [success.url],
+      {
+        policy: opts.policy,
+        maxRedirects: opts.maxRedirects,
+      },
+    );
+
+    const enforceRedirects = opts.enforceRedirectPolicy ?? strict;
+    if (enforceRedirects && !redirectDiagnostics.allowed) {
+      return toResult(
+        "invalid",
+        `redirect policy violation: ${redirectDiagnostics.failureReason ?? "blocked"}${redirectDiagnostics.failureDetail ? ` (${redirectDiagnostics.failureDetail})` : ""}`,
+        [],
+        false,
+        redirectDiagnostics,
+      );
+    }
 
     // Incompatible cached decision check: if the result was bound to an incompatible revision, refuse it.
     if (success.policyRevision !== undefined && success.policyRevision !== activeRevision) {
@@ -765,7 +807,7 @@ export function validateResearchContent(
     // An empty body is not a resolution source. Whitespace-only bodies are
     // treated the same: they carried no evidence.
     if (!success.body.trim()) {
-      return toResult("invalid", "fetched body is empty", [], false);
+      return toResult("invalid", "fetched body is empty", [], false, redirectDiagnostics);
     }
 
     // Hash integrity: the gateway stores the SHA-256 of the body at capture
@@ -902,9 +944,17 @@ function result(
   reason: string,
   privacyFindings: PrivacyFinding[],
   usable: boolean,
+  redirectDiagnostics?: RedirectPolicyDiagnostics,
   policyRevision: string = getContentValidationPolicyRevision(),
 ): ContentValidationResult {
-  return { state, reason, privacyFindings, usable, policyRevision };
+  return {
+    state,
+    reason,
+    privacyFindings,
+    usable,
+    policyRevision,
+    ...(redirectDiagnostics ? { redirectDiagnostics } : {}),
+  };
 }
 
 /**

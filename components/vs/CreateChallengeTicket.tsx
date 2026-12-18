@@ -19,7 +19,7 @@ import {
   CREATE_TICKET_SHELL_CLASS,
   CREATE_TICKET_WATERMARK_CLASS,
 } from "@/lib/createFormResponsive";
-import { parsePrefillParams } from "@/lib/mirror-prefill";
+import { parseMirrorPrefill } from "@/lib/mirror-prefill";
 
 export type ChallengeSide = "yes" | "no";
 
@@ -201,13 +201,16 @@ export default function CreateChallengeTicket({
           ? resolvedSearch.slice(1)
           : resolvedSearch,
       );
-      return parsePrefillParams(params, maxAmount);
+      return parseMirrorPrefill(
+        { side: params.get("side"), amount: params.get("amount") },
+        maxAmount,
+      );
     } catch {
       return null;
     }
   }, [resolvedSearch, maxAmount]);
 
-  const effectiveStake = prefill ? prefill.amount : stakeAmount;
+  const effectiveStake = prefill?.amount ?? stakeAmount;
   const stakeStr = Number.isFinite(effectiveStake)
     ? effectiveStake.toFixed(2)
     : "—";
@@ -375,7 +378,7 @@ export default function CreateChallengeTicket({
                 </span>
               </div>
             ) : null}
-            {prefill ? (
+            {prefill?.side ? (
               <div>
                 <div className="mb-1 block text-[10px] font-bold uppercase tracking-[0.14em] text-pv-muted">
                   {t("ticketSideLabel")}

@@ -67,7 +67,7 @@ export default function StaleIndexWarning({
           onClick={onRefresh}
           disabled={refreshing}
           aria-busy={refreshing}
-          className="focus-ring inline-flex min-h-[44px] shrink-0 wxite-nowrap items-center justify-center gap-2 rounded border border-pv-gold/50 px-4 py-2 font-display text-xs font-bold uppercase tracking-wide transition-colors hover:bg-pv-gold/10 disabled:cursor-wait disabled:opacity-70"
+          className="focus-ring inline-flex min-h-[44px] shrink-0 whitespace-nowrap items-center justify-center gap-2 rounded border border-pv-gold/50 px-4 py-2 font-display text-xs font-bold uppercase tracking-wide transition-colors hover:bg-pv-gold/10 disabled:cursor-wait disabled:opacity-70"
         >
           <RefreshCw size={14} className={refreshing ? "animate-spin" : ""} aria-hidden />
           {refreshing ? t("refreshing") : t("refresh")}

@@ -123,7 +123,7 @@ export function buildDryRunBatchManifest(input: BatchManifestInput): DryRunBatch
   let planned = 0n;
   let proposed = 0;
 
-  const entries = parsed.entries.map(({ index, statement, candidate }): BatchManifestEntry => {
+  const entries = parsed.entries.map(({ index, statement, candidate, rejectionReason }): BatchManifestEntry => {
     let rejection: BatchManifestEntry["rejection"] = null;
     let resolutionUrl = candidate?.resolutionUrl ?? null;
     const reject = (code: BatchRejectionCode, detail: string) => { rejection = { code, detail }; };
@@ -140,7 +140,7 @@ export function buildDryRunBatchManifest(input: BatchManifestInput): DryRunBatch
         // but never copy the unsafe value into a shareable manifest.
         resolutionUrl = null;
         reject("invalid_resolution_url", "Resolution URL must be HTTP(S) without embedded credentials");
-      } else if (deadline === null) {
+      } else if (deadline === null || rejectionReason === "invalid_deadline") {
         reject("invalid_deadline", "Deadline must be a valid ISO timestamp with timezone");
       } else if (deadline <= now) {
         reject("deadline_elapsed", "Deadline must be later than evaluatedAt");

@@ -6,6 +6,9 @@ import { toast } from "sonner";
 
 import {
   WALLET_SIGNING_OPERATION_MESSAGE_KEYS,
+  isObsoleteSigningIntentError,
+  isRejection,
+  isTransportUnavailable,
   useWallet,
 } from "@/lib/wallet";
 import {
@@ -38,6 +41,8 @@ export function useUsdcTrustline(): UsdcTrustline {
     signingBlockedByOtherTab = false,
     signingRecovery = null,
     acknowledgeSigningRecovery,
+    sessionRevision,
+    intentGeneration,
   } = useWallet();
   const t = useTranslations("wallet");
   const [state, setState] = useState<TrustlineState>({ status: "unknown", balance: null });
@@ -57,6 +62,7 @@ export function useUsdcTrustline(): UsdcTrustline {
     if (!address) {
       setState({ status: "unknown", balance: null });
       setCheckedAddress(null);
+      setCheckedRevision(null);
       setFailureKind(null);
       setLoading(false);
       return;
@@ -91,6 +97,7 @@ export function useUsdcTrustline(): UsdcTrustline {
   const refresh = useCallback(() => {
     if (address) invalidateTrustlineRead(address);
     setCheckedAddress(null);
+    setCheckedRevision(null);
     setFailureKind(null);
     setLoading(true);
     setTick((n) => n + 1);
@@ -115,7 +122,7 @@ export function useUsdcTrustline(): UsdcTrustline {
         return false;
       }
 
-      const next = await readUsdcTrustline(signer.publicKey);
+      const next = await readUsdcTrustline(signer.publicKey, { sessionRevision });
       if (addressRef.current !== boundAddress) {
         return false;
       }
@@ -171,47 +178,6 @@ export function useUsdcTrustline(): UsdcTrustline {
     signingRecovery,
     acknowledgeSigningRecovery: acknowledgeRecovery,
   };
-}
-
-export function UsdcPreflightPreview({
-  fees,
-  reserveReady,
-  usdcExposure,
-}: {
-  fees: string;
-  reserveReady: boolean;
-  usdcExposure: bigint;
-}) {
-  const t = useTranslations("wallet");
-  return (
-    <div
-      className="border border-pv-ink/[0.12] bg-pv-ink/[0.03] p-4"
-      role="status"
-      aria-live="polite"
-      data-testid="preflight-preview"
-    >
-      <h3 className="font-mono text-[10px] uppercase tracking-wider text-pv-muted">
-        {t("preflightTitle")}
-      </h3>
-      <p className="mt-1 text-[11px] text-pv-muted">{t("preflightNotExecuted")}</p>
-      <dl className="mt-2 space-y-1 text-[12px] text-pv-muted">
-        <div>
-          <dt className="inline">{t("preflightFees")}: </dt>
-          <dd className="inline">{fees} XLM</dd>
-        </div>
-        <div>
-          <dt className="inline">{t("preflightReserve")}: </dt>
-          <dd className="inline">
-            {reserveReady ? t("preflightReserveReady") : t("preflightReserveShort")}
-          </dd>
-        </div>
-        <div>
-          <dt className="inline">{t("preflightExposure")}: </dt>
-          <dd className="inline">{usdcExposure.toString()} USDC (integer units)</dd>
-        </div>
-      </dl>
-    </div>
-  );
 }
 
 function UsdcTrustlineGateView({

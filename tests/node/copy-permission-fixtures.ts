@@ -245,6 +245,7 @@ export function createCopyPermissionScenario(options: {
         usedThisWeekUsdc: usage.usedThisWeekUsdc,
         openExposureUsdc: usage.openExposureUsdc,
         realizedLossAtomic: "0",
+        principalAtRiskAtomic: executedRows.reduce((sum, row) => sum + BigInt(String(row.stake_atomic)), 0n).toString(),
       },
       existingClaimIds: new Set(rows.filter((row) => row.status === "executed").map((row) => row.claimId)),
       ancestryAgentIds: [state.permission.signalAgentId],

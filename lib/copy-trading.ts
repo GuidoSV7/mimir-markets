@@ -59,6 +59,8 @@ export interface CopyPermission {
   expiresAt: number;
   depth: 1;
   status: "active" | "revoked" | "paused";
+  /** Revocation time (epoch ms) when recorded; absent for active permissions and older rows. */
+  revokedAt?: number;
   spendPermission: { token: string; spender: string; allowanceAtomic: bigint; periodSeconds: number };
   signedPolicyHash: string;
   /** Monotonic policy revision counter. When absent, defaults to 0. */
@@ -112,6 +114,7 @@ export type CopySkipReason =
   | "confidence_below_floor" | "payout_below_floor" | "position_cap"
   | "daily_cap" | "weekly_cap" | "open_exposure_cap" | "spend_permission_mismatch"
   | "loss_limit" | "simulation_failed" | "policy_hash_mismatch";
+export type CopyLifecycleReason = "permission_revoked" | "permission_expired";
 
 export interface CopyExecutionContext {
   now: number;
@@ -338,6 +341,24 @@ export function verifyCopyPermissionReviewDigest(
   return { ok: true };
 }
 
+/**
+ * Canonical revision identifier for a copy permission.
+ *
+ * Deterministically combines permissionId, monotonic revision counter (if present),
+ * lifecycle status, and the SHA-256 hash of all policy parameters (caps, allowlists,
+ * thresholds, and spend permission terms).
+ *
+ * Any policy update, cap adjustment, spend permission change, or status change
+ * (pause, revocation) produces a new revision string, invalidating previous previews.
+ */
+export function copyPermissionRevision(
+  permission: CopyPermission | Omit<CopyPermission, "signedPolicyHash">,
+): string {
+  const hash = copyPolicyHash(permission);
+  const rev = "revision" in permission && typeof permission.revision === "number" ? permission.revision : 0;
+  return sha256Hex(`${permission.permissionId}|rev:${rev}|status:${permission.status}|policy:${hash}`);
+}
+
 function parseAtomicString(value: string): bigint {
   if (!/^(0|[1-9]\d*)$/.test(value)) throw new Error("invalid atomic amount");
   return BigInt(value);
@@ -378,8 +399,6 @@ export function evaluateCopy(permission: CopyPermission, signal: CopySignal, con
   if (context.globalPaused || isPaused("copy_execution", context.env)) return { allowed: false, reason: "global_paused" };
   if (permission.status === "revoked") return { allowed: false, reason: "permission_revoked" };
   if (permission.status === "paused") return { allowed: false, reason: "permission_paused" };
-  if (permission.status === "revoked") return { allowed: false, reason: "permission_revoked" };
-  if (context.now >= permission.expiresAt) return { allowed: false, reason: "permission_expired" };
   if (!Number.isSafeInteger(context.now) || !context.usage ||
       typeof context.usage.usedTodayUsdc !== "number" ||
       typeof context.usage.usedThisWeekUsdc !== "number" ||
@@ -943,8 +962,6 @@ export function explainCopySkipReason(reason: CopySkipReason): string {
       return "The copy permission is currently paused.";
     case "permission_expired":
       return "The copy permission has expired.";
-    case "permission_revoked_terminal":
-      return "The copy permission was revoked and will not become active again; do not retry.";
     case "self_copy":
       return "You cannot copy your own signals.";
     case "copy_depth":
@@ -987,61 +1004,6 @@ export function explainCopySkipReason(reason: CopySkipReason): string {
       return "Unknown skip reason.";
   }
 }
-
-/** One owner-visible step in a copy execution timeline. */
-export interface CopyExecutionTimelineEntry {
-  executionId: string;
-  createdAt: number;
-  status: CopyAuditRecord["status"];
-  sourcePositionId: string;
-  signalAgentId: string;
-  sourceAttributionId: string;
-  stakeUsdc: number;
-  /** Ledger sequence the pre-flight simulation ran against. */
-  simulationLedger: string;
-  /** Chain outcome reference; absent when no transaction was submitted. */
-  txHash?: string;
-  skipReason?: CopySkipReason;
-  summary: string;
-}
-
-/**
- * Builds an owner-readable timeline of copy executions for one permission,
- * newest first. Only references (ids, hashes, ledgers) and outcome text are
- * emitted; no signing material or agent reasoning is included.
- */
-export function explainCopyExecutionTimeline(
-  records: readonly CopyAuditRecord[],
-  permissionId: string,
-): CopyExecutionTimelineEntry[] {
-  return records
-    .filter((record) => record.permissionId === permissionId)
-    .slice()
-    .sort((a, b) => b.createdAt - a.createdAt)
-    .map((record) => {
-      const stakeUsdc = atomicToDisplayUsdc(record.stakeAtomic);
-      const summary =
-        record.status === "executed"
-          ? `Copied ${stakeUsdc} USDC from ${record.sourceAttributionId}.`
-          : record.status === "skipped" && record.skipReason
-            ? explainCopySkipReason(record.skipReason)
-            : `Execution ${record.status}.`;
-      return {
-        executionId: record.executionId,
-        createdAt: record.createdAt,
-        status: record.status,
-        sourcePositionId: record.sourcePositionId,
-        signalAgentId: record.signalAgentId,
-        sourceAttributionId: record.sourceAttributionId,
-        stakeUsdc,
-        simulationLedger: record.simulationBlock.toString(),
-        txHash: record.txHash,
-        skipReason: record.skipReason,
-        summary,
-      };
-    });
-}
-
 // ── Copy execution recovery (#885) ──────────────────────────────────────────
 //
 // After a submission whose result is unknown (timeout, crash, dropped
@@ -1214,4 +1176,105 @@ export function reservedSpendAtomic(intents: readonly CopyExecutionIntent[]): bi
     if (intent.status === "pending" || intent.status === "unknown") total += intent.stakeAtomic;
   }
   return total;
+}
+
+
+// ── Copy exposure reservations ──────────────────────────────────────────────
+
+export interface CopyExposureReservation {
+  reservationId: string;
+  permissionId: string;
+  permissionRevision: string;
+  ownerWallet: string;
+  sourcePositionId: string;
+  stakeAtomic: bigint;
+  status: "held" | "settled" | "released";
+  createdAt: number;
+}
+
+export type CopyExposureReservationDecision =
+  | { ok: true }
+  | {
+      ok: false;
+      reason:
+        | "permission_revision_mismatch"
+        | "permission_revoked"
+        | "permission_paused"
+        | "permission_expired"
+        | "daily_cap"
+        | "weekly_cap"
+        | "open_exposure_cap";
+    };
+
+export function evaluateCopyExposureReservation(args: {
+  permission: CopyPermission;
+  permissionRevision: string;
+  stakeAtomic: bigint;
+  usage: { dailyUsedAtomic: bigint; weeklyUsedAtomic: bigint; openExposureAtomic: bigint };
+  nowMs: number;
+}): CopyExposureReservationDecision {
+  const { permission, permissionRevision, stakeAtomic, usage, nowMs } = args;
+  if (permissionRevision !== copyPermissionRevision(permission)) return { ok: false, reason: "permission_revision_mismatch" };
+  if (permission.status === "revoked") return { ok: false, reason: "permission_revoked" };
+  if (permission.status === "paused") return { ok: false, reason: "permission_paused" };
+  if (!Number.isSafeInteger(nowMs) || nowMs >= permission.expiresAt) return { ok: false, reason: "permission_expired" };
+  if (stakeAtomic <= 0n) return { ok: false, reason: "daily_cap" };
+  if (usage.dailyUsedAtomic + stakeAtomic > parseUsdcAtomic(permission.dailyCapUsdc)) return { ok: false, reason: "daily_cap" };
+  if (usage.weeklyUsedAtomic + stakeAtomic > parseUsdcAtomic(permission.weeklyCapUsdc)) return { ok: false, reason: "weekly_cap" };
+  if (usage.openExposureAtomic + stakeAtomic > parseUsdcAtomic(permission.totalOpenExposureUsdc)) return { ok: false, reason: "open_exposure_cap" };
+  return { ok: true };
+}
+
+/** One owner-visible step in a copy execution timeline. */
+export interface CopyExecutionTimelineEntry {
+  executionId: string;
+  createdAt: number;
+  status: CopyAuditRecord["status"];
+  sourcePositionId: string;
+  signalAgentId: string;
+  sourceAttributionId: string;
+  stakeUsdc: number;
+  /** Ledger sequence the pre-flight simulation ran against. */
+  simulationLedger: string;
+  /** Chain outcome reference; absent when no transaction was submitted. */
+  txHash?: string;
+  skipReason?: CopySkipReason;
+  summary: string;
+}
+
+/**
+ * Builds an owner-readable timeline of copy executions for one permission,
+ * newest first. Only references (ids, hashes, ledgers) and outcome text are
+ * emitted; no signing material or agent reasoning is included.
+ */
+export function explainCopyExecutionTimeline(
+  records: readonly CopyAuditRecord[],
+  permissionId: string,
+): CopyExecutionTimelineEntry[] {
+  return records
+    .filter((record) => record.permissionId === permissionId)
+    .slice()
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .map((record) => {
+      const stakeUsdc = atomicToDisplayUsdc(record.stakeAtomic);
+      const summary =
+        record.status === "executed"
+          ? `Copied ${stakeUsdc} USDC from ${record.sourceAttributionId}.`
+          : record.status === "skipped" && record.skipReason
+            ? explainCopySkipReason(record.skipReason)
+            : `Execution ${record.status}.`;
+      return {
+        executionId: record.executionId,
+        createdAt: record.createdAt,
+        status: record.status,
+        sourcePositionId: record.sourcePositionId,
+        signalAgentId: record.signalAgentId,
+        sourceAttributionId: record.sourceAttributionId,
+        stakeUsdc,
+        simulationLedger: record.simulationBlock.toString(),
+        txHash: record.txHash,
+        skipReason: record.skipReason,
+        summary,
+      };
+    });
 }

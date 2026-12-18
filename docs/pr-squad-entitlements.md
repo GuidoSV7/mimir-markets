@@ -136,7 +136,7 @@ New tests in `test_entitlements.rs`:
 `main` did not compile (`mimir-squad` and `mimir-market` roots, `test_fee_recipient_rotation.rs`
 and `test_preview_parity.rs` carried merge losses from earlier PRs). This change
 restores those files so the contract suite runs, without changing deployed
-behaviour: `#[config(test)]` → `#[cfg(test)]`, missing `CancelPreview` /
+behaviour: `#[cfg(test)]` → `#[cfg(test)]`, missing `CancelPreview` /
 `SettlementReadiness` / `SquadLimits` types, the pause and fee-recipient entry
 points the contract surface already referenced, and the parity fixtures now read
 the current `tests/fixtures/squad-payouts` schema.

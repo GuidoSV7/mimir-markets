@@ -1,4 +1,4 @@
-import Link from "next/link";
+import { Link } from "@/i18n/navigation";
 import { getOracle, getOwner } from "@/lib/contract";
 import { readAgentBalances } from "@/lib/agent-wallets";
 import { readContractActivity, type ActivityRow } from "@/lib/server/contract-activity";

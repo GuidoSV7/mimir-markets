@@ -1,8 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { dailyReturnPoints, navSeries, simulateVirtualBasket, VIRTUAL_BASKET_INITIAL_NAV_ATOMIC, type BasketAgentResult, type BasketAgentWeight } from "../../lib/baskets";
-
+import {
+  dailyReturnPoints,
+  navSeries,
+  simulateVirtualBasket,
+  VIRTUAL_BASKET_INITIAL_NAV_ATOMIC,
+  type BasketAgentResult,
+  type BasketAgentWeight,
+} from "../../lib/baskets";
 
 const DAY = 86_400_000;
 const DAY_ONE = 3 * DAY;
@@ -15,7 +21,7 @@ function result(overrides: Partial<BasketAgentResult> = {}): BasketAgentResult {
   };
 }
 
-test("a day's return is P& L ver what was staked that day", () => {
+test("a day's return is P&L over what was staked that day", () => {
   const points = dailyReturnPoints([result({ pnlAtomic: 2_000_000n, stakeAtomic: 2_000_000n })]);
   assert.equal(points.length, 1);
   // Doubled the stake: +100% is 10000 bps.

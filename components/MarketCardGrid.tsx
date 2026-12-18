@@ -23,7 +23,7 @@ export default function MarketCardGrid({
   columns,
   "aria-label": ariaLabel = "Market cards",
 }: MarketCardGridProps) {
-  const ref = useRef<HTMLDiv>Element>(null);
+  const ref = useRef<HTMLDivElement>(null);
   const helpRef = useRef<HTMLDetailsElement>(null);
 
   const openHelp = useCallback(() => {

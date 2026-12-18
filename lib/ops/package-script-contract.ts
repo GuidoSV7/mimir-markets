@@ -143,6 +143,26 @@ export const REVIEWED_PACKAGE_SCRIPTS: Readonly<Record<string, ReviewedScriptSpe
     category: "test",
     supportsArgForwarding: true,
   },
+  "test:visual": {
+    command: "playwright test --config=playwright.visual.config.ts",
+    category: "test",
+    supportsArgForwarding: true,
+  },
+  prepack: {
+    command: "node scripts/check-tracked-path-case.mjs",
+    category: "release",
+    supportsArgForwarding: false,
+  },
+  "release:check-plan": {
+    command: "tsx scripts/release-check-plan.ts",
+    category: "release",
+    supportsArgForwarding: false,
+  },
+  "test:visual:update": {
+    command: "playwright test --config=playwright.visual.config.ts --update-snapshots",
+    category: "test",
+    supportsArgForwarding: true,
+  },
   "test:api-fixtures": {
     command: "node scripts/run-node-tests.mjs api-contract-fixtures",
     category: "test",
@@ -223,11 +243,6 @@ export const REVIEWED_PACKAGE_SCRIPTS: Readonly<Record<string, ReviewedScriptSpe
   },
 
   // Release, security & verification gates
-  prepack: {
-    command: "node scripts/check-tracked-path-case.mjs",
-    category: "release",
-    supportsArgForwarding: false,
-  },
   "sbom:release": {
     command: "node scripts/generate-release-sbom.mjs",
     category: "release",
@@ -318,6 +333,11 @@ export const REVIEWED_PACKAGE_SCRIPTS: Readonly<Record<string, ReviewedScriptSpe
   council: {
     command: "tsx --env-file-if-exists=.env.local agents/council/index.ts",
     category: "worker",
+    supportsArgForwarding: true,
+  },
+  "report:council-independence": {
+    command: "tsx scripts/report-council-independence.ts",
+    category: "ops",
     supportsArgForwarding: true,
   },
   sync: {

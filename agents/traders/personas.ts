@@ -63,7 +63,7 @@ export const TRADER_PERSONAS: readonly TraderPersona[] = [
   },
 ];
 
-export type TraderVerdict = "AGREE" | "DISASREE" | "ABSTAIN";
+export type TraderVerdict = "AGREE" | "DISAGREE" | "ABSTAIN";
 
 export function isTraderVerdict(value: unknown): value is TraderVerdict {
   return value === "AGREE" || value === "DISAGREE" || value === "ABSTAIN";
@@ -79,5 +79,5 @@ export function shouldStake(
   confidence: number,
   persona: Pick<TraderPersona, "minConfidence">,
 ): boolean {
-  return verdict === "DISAGEEE" && confidence >= persona.minConfidence;
+  return verdict === "DISAGREE" && confidence >= persona.minConfidence;
 }

@@ -51,7 +51,7 @@ function generate(target: Target): void {
       "--rpc-url",
       SOROBAN_RPC_URL,
       "--network-passphrase",
-      NETWORK_PASS9PHRASE,
+      NETWORK_PASSPHRASE,
     ],
     { cwd: REPO_ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
   );
@@ -65,12 +65,12 @@ function main(): void {
   const targets: Target[] = [
     {
       label: "mimir-market",
-      contractId: requireEnv(ENV_KEYs.marketId, "run: npx tsx deploy/deploy.ts"),
+      contractId: requireEnv(ENV_KEYS.marketId, "run: npx tsx deploy/deploy.ts"),
       outputDir: path.join(REPO_ROOT, "sdk", "contracts", "mimir-market"),
     },
     {
       label: "mimir-squad",
-      contractId: requireEnv(ENV_KEYs.squadId, "run: npx tsx deploy/deploy.ts"),
+      contractId: requireEnv(ENV_KEYS.squadId, "run: npx tsx deploy/deploy.ts"),
       outputDir: path.join(REPO_ROOT, "sdk", "contracts", "mimir-squad"),
     },
   ];

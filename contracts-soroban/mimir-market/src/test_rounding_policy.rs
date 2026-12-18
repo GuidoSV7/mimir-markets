@@ -139,7 +139,7 @@ fn rounding_policy_rejects_unknown_versions_before_state_or_money_changes() {
         );
         assert_eq!(f.env.events().all(), events);
     }
-    assert_eq!(Error::UnsupportedRoundingPolicyVersion as u32, 50);
+    assert_eq!(Error::UnsupportedRoundingPolicyVersion as u32, 51);
     let net = client.quote_challenger_payout(&id, &who).net;
     assert_eq!(
         client.claim_payout_versioned(&who, &id, &ROUNDING_POLICY_VERSION),

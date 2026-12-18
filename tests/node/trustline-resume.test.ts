@@ -13,6 +13,7 @@ import {
   submitUsdcTrustline,
   type TrustlineTransactionOutcome,
 } from "../../lib/stellar-trustline";
+import { USDC_ISSUER } from "../../lib/usdc";
 
 const ACCOUNT = "GB5DLP3MNPUXXJ6P67XGD3OV3ZVIMZN3NZDLVDIYQN6JSC2M7QMMBL4E";
 
@@ -22,7 +23,7 @@ function fakeAccountWithUsdc(): { balances: Array<{ asset_type: string; asset_co
       {
         asset_type: "credit_alphanum4",
         asset_code: "USDC",
-        asset_issuer: "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN",
+        asset_issuer: USDC_ISSUER,
         balance: "0.0000000",
       },
     ],
@@ -107,6 +108,7 @@ test("boundary: submitted is not confirmed", () => {
   const submitted: TrustlineTransactionOutcome = { status: "submitted", hash: "abc" };
   const confirmed: TrustlineTransactionOutcome = { status: "confirmed", hash: "abc" };
   assert.notEqual(submitted.status, confirmed.status);
-  assert.equal(submitted.status === "confirmed", false);
-  assert.equal(confirmed.status === "confirmed", true);
+  const isConfirmed = (outcome: TrustlineTransactionOutcome) => outcome.status === "confirmed";
+  assert.equal(isConfirmed(submitted), false);
+  assert.equal(isConfirmed(confirmed), true);
 });

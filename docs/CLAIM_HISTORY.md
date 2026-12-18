@@ -41,7 +41,7 @@ Amounts are integer USDC; no value is expressed in XLM.
 - Returns transitions with `seq > cursor`, oldest first. Use `cursor = 0` for
   the first page, then the previous page's `next_cursor`.
 - `limit` is capped at `MAX_HISTORY_PAGE_SIZE` (50). `limit = 0` means 50; a
-  larger `limit` is refused with `HistoryPageTooLarge` (49) before any storage
+  larger `limit` is refused with `HistoryPageTooLarge` (50) before any storage
   is read.
 - A page opens the claim's history head plus one entry per returned
   transition. It never reads the challenger roster, so its cost is O(page)

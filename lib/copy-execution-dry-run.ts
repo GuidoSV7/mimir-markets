@@ -3,7 +3,6 @@ import {
   createCopyPreviewCacheEntry,
   evaluateCopy,
   setCopyPreviewCache,
-  type CopyDryRunContext as _,
   type CopyExecutionContext,
   type CopyPermission,
   type CopyPreviewCacheEntry,
@@ -65,7 +64,6 @@ export function buildCopyExecutionDryRun(args: {
 
   return {
     mode: "dry_run" as const,
-    preflight: true as const,
     stateSource: "supplied_snapshot" as const,
     policyEligible,
     reason: !decision.allowed ? decision.reason : !previewGate.allowed ? previewGate.reason : null,

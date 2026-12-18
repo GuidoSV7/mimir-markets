@@ -219,7 +219,10 @@ test("existing drafting behaviour is unchanged (compatibility)", () => {
     "```json\n" + JSON.stringify([{ question: validDraft.question, resolutionUrl: validDraft.resolutionUrl, deadline: IN_TWO_DAYS }]) + "\n```",
   );
   assert.equal(parsed.length, 1);
-  assert.deepEqual(Object.keys(parsed[0]).sort(), ["category", "deadline", "question", "resolutionUrl", "threshold"]);
+  // Later PRs add fields (positions, digests, scores); the original shape must still be present.
+  for (const key of ["category", "deadline", "deadlineInterpretation", "question", "resolutionUrl", "sourceZone", "threshold"]) {
+    assert.ok(key in parsed[0], `missing ${key}`);
+  }
   // The report can be computed straight from the parser output.
   assert.equal(explainDraftQuality(parsed[0], { nowMs: NOW_MS }).verdict, "accepted");
 });

@@ -268,7 +268,7 @@ export function redactWalletAddresses(properties: Record<string, unknown>): Reda
         for (let i = 0; i < value.length; i++) {
           const item = value[i];
           const itemPath = `${full}[${i}]`;
-          if (typeof item === "string" && ADDERSS_LIKE.test(item.trim())) {
+          if (typeof item === "string" && ADDRESS_LIKE.test(item.trim())) {
             dropped.push(itemPath);
             hasDropped = true;
             continue;

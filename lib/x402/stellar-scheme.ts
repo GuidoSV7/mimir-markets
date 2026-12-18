@@ -570,18 +570,19 @@ async function verifyStellarPaymentLedger(
     };
   }
 
-  const [, reqIssuer] = requirements.asset.split(":");
-  let paid = 0n;
-  for (const op of operations) {
-    if (op.type !== "payment") continue;
-    if (op.transaction_successful === false) continue;
-    if (op.from !== proof.payer || op.to !== requirements.payTo) continue;
-    if (op.asset_type === "native") continue;
-    if (op.asset_code !== X402_ASSET_CODE || op.asset_issuer !== reqIssuer) continue;
-    if (!op.amount) continue;
-    paid += parseUsdcAtomic(op.amount);
-  }
-  if (paid === 0n) {
+  // Only a plain `payment` counts. A path payment could be made to satisfy the
+  // same quote, but its `amount` semantics differ per variant and an ambiguous
+  // amount check on a money path is not worth the flexibility.
+  const candidates = operations.filter(
+    (op) =>
+      op.type === "payment" &&
+      op.from === proof.payer &&
+      op.to === requirements.payTo &&
+      op.asset_type !== "native" &&
+      op.asset_code === X402_ASSET_CODE &&
+      op.asset_issuer === X402_ASSET_ISSUER,
+  );
+  if (candidates.length === 0) {
     return {
       ok: false,
       reason: "no_matching_payment",
@@ -589,6 +590,17 @@ async function verifyStellarPaymentLedger(
       observedAt: now,
       policy,
     };
+  }
+  // Summed, not "first match": a buyer batching two operations in one transaction
+  // has genuinely paid the total, and charging it for only one of them would be a
+  // silent overcharge.
+  let paid = 0n;
+  for (const op of candidates) {
+    try {
+      paid += parseUsdcAtomic(op.amount ?? "0");
+    } catch {
+      /* an amount Horizon reports outside 7dp cannot be counted; ignore it */
+    }
   }
   const required = BigInt(requirements.amount);
   if (paid < required) {
@@ -623,8 +635,6 @@ async function verifyStellarPaymentLedger(
 // Re-exported for callers that only need the seller-side helpers.
 export { formatAtomicUsdc, transferUsdc };
 export type { AgentWallet, PaymentPayload, PaymentPayloadContext, PaymentPayloadResult, Network, SettleResponse, SupportedKind, SupportedResponse, VerifyResponse, SchemeNetworkClient, SchemeNetworkFacilitator, SchemeNetworkServer, FacilitatorClient, X402_NETWORK, X402_SCHEME };
-
-// ── Decision trace (privacy-safe) ─────────────────────────────────────────────
 
 /** Ed25519 check. Fails closed on anything malformed, like `lib/stellar-message.ts`. */
 function verifyProofSignature(proof: StellarPaymentProof, message: string): boolean {

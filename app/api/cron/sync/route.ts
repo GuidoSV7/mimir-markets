@@ -1,4 +1,5 @@
 import { authorizeRequest } from "@/lib/api/policy";
+import { observationFreshness } from "@/lib/api/schema";
 import { NextResponse } from "next/server";
 
 import { beat } from "@/lib/ops/heartbeat";
@@ -63,11 +64,8 @@ export async function GET(request: Request) {
         stateChanges: summary.stateChanges,
         corrected: summary.corrected,
         inconsistencies: summary.inconsistencies,
-        freshness: {
-          trustedLedger: summary.trustedLedger ?? null,
-          observedAt,
-          knownGaps: summary.knownGaps ?? [],
-        },
+        // ReconcileResult carries no trusted ledger or gap list, so those stay empty.
+        freshness: observationFreshness({ observedAt }),
       },
       {
         headers: {

@@ -32,6 +32,8 @@ function captured(body: string, contentType = "application/json"): FetchResult {
     body,
     contentHash: sha256Hex(body),
     capturedAt: NOW,
+    servedAt: NOW,
+    acquisition: "fetched",
     bytes: Buffer.byteLength(body),
     fromCache: false,
     redirects: 0,

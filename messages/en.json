@@ -1,9 +1,11 @@
 {
   "liveDeadline": {
-    "phaseOpen": "OPEN",
-    "phaseLocked": "LOCKED",
-    "phaseVerifying": "VERIFYING",
-    "phaseSettled": "SETTLED"
+    "phase": {
+      "open": "OPEN",
+      "locked": "LOCKED",
+      "verifying": "VERIFYING",
+      "proven": "SETTLED"
+    }
   },
   "metadata": {
     "title": "Mimir Markets",
@@ -30,6 +32,7 @@
     "staleWarningDescription": "The read index is behind or its last update is unknown. Check the latest on-chain details before making a decision.",
     "refresh": "Refresh",
     "refreshing": "Refreshing",
+    "dismiss": "Dismiss",
     "sourceIndex": "indexed cache",
     "sourceContract": "on-chain read"
   },
@@ -1150,7 +1153,8 @@
     "signingOperationSignTransaction": "transaction signature",
     "signingOperationSignAuthEntry": "authorization signature",
     "signingOperationSignMessage": "message signature",
-    "signingOperationEnableTrustline": "USDC trustline setup"
+    "signingOperationEnableTrustline": "USDC trustline setup",
+    "trustlineTransportUnavailable": "Wallet transport unavailable. Check that your wallet extension is active."
   },
   "fees": {
     "loadFailed": "Could not read the fee schedule from the network.",

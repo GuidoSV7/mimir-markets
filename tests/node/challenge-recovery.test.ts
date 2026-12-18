@@ -40,7 +40,7 @@ function makeRecord(
     txHash: TX_HASH,
     address: WALLET.toLowerCase(),
     stakeAmount: 5,
-    submittedAtMs: 1_000_000,
+    submittedAtMs: Date.now(), // storage reads drop records older than CHALLENGE_RECOVERY_MAX_AGE_MS
     status: "unknown",
     statusChecks: 0,
     ...overrides,

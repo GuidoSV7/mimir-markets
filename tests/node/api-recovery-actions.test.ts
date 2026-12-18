@@ -15,7 +15,7 @@ const LEGACY: Record<ApiErrorCode, [number, boolean, number?]> = {
   nonce_reused: [401, false], request_expired: [401, true, 0],
   forbidden: [403, false], capability_missing: [403, false],
   agent_revoked: [403, false], agent_paused: [403, true, 300],
-  not_found: [404, false], conflict: [409, false],
+  not_found: [404, false], conflict: [409, false], precondition_failed: [412, true, 0],
   rate_limited: [429, true, 60], budget_exhausted: [429, true, 3600],
   upstream_unavailable: [503, true, 30], internal_error: [500, true, 5],
 };

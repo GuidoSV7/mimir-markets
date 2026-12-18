@@ -53,13 +53,6 @@ pub const USDC_DECIMALS: u32 = 7;
 /// A queued oracle rotation cannot take effect before this much time passes.
 pub const ORACLE_TIMELOCK_SECONDS: u64 = 172_800; // 2 days
 
-/// Storage schema version of the squad pool contract, exposed to indexers so
-/// they can refuse to interpret storage written under an unsupported layout.
-pub const SCHEMA_VERSION: u32 = 1;
-
-/// Lowest schema version an indexer built against this descriptor will accept.
-pub const MIN_SUPPORTED_SCHEMA_VERSION: u32 = 1;
-
 /// A queued fee-recipient rotation cannot take effect before this much time passes.
 pub const FEE_RECIPIENT_TIMELOCK_SECONDS: u64 = 172_800; // 2 days
 
@@ -106,41 +99,6 @@ pub struct ClaimResult {
     pub net: i128,
 }
 
-/// Protocol limits enforced by `create_market`, exposed for clients so a UI can
-/// validate a market before submitting it.
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SquadLimits {
-    pub max_fee_bps: u32,
-    pub min_duration: u64,
-    pub max_duration: u64,
-    pub max_question_bytes: u32,
-}
-
-/// Read-only settlement readiness for one market: whether it is already
-/// resolved, whether the oracle may resolve it now, whether pre-deadline
-/// withdrawals are still open, and the escrow still owed to winners.
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SettlementReadiness {
-    pub resolved: bool,
-    pub oracle_ready: bool,
-    pub withdrawal_open: bool,
-    pub remaining_escrow: i128,
-}
-
-/// Versioned, digest-bound settlement manifest. Binds the winning side, fee
-/// policy and pool totals so that every claim order can be checked against a
-/// single commitment, and so integer conservation (`pool_a + pool_b ==
-/// winners_payout_gross + fee_total + residual`) is verifiable exactly.
-#[contracttype]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SchemaDescriptor {
-    pub schema_version: u32,
-    pub min_supported_version: u32,
-    pub usdc_decimals: u32,
-}
-
 /// Explicit claim state for a wallet's position in a squad market.
 ///
 /// Distinguishes the states that were previously collapsed into a zero amount:
@@ -157,7 +115,156 @@ pub enum ClaimStatus {
     AlreadyClaimed,
 }
 
+/// One participant's read-only entitlement in a squad market.
+///
+/// Amounts are exact integer USDC atomic units, computed by the same helpers
+/// `claim` uses, so a record never disagrees with the payout it previews.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParticipantEntitlement {
+    pub participant: Address,
+    pub side: u32,
+    /// Deposited amount on this side, before any payout.
+    pub principal: i128,
+    /// Gross payout the participant would receive, before fees.
+    pub gross: i128,
+    /// Fee charged on profit only.
+    pub fee: i128,
+    /// Amount the participant would receive: `gross - fee`.
+    pub net: i128,
+    /// Whether the participant has already pulled this position.
+    pub claimed: bool,
+}
+
+/// A paginated window into a squad market's participant entitlements.
+///
+/// `items` holds up to `limit` records starting at `offset`, ordered by side
+/// (`SIDE_A` entries first, then `SIDE_B`), each side in deposit order.
+/// `total` is the full roster length so a caller can detect the last page
+/// without fetching an extra empty one.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EntitlementPage {
+    pub items: Vec<ParticipantEntitlement>,
+    /// Roster position of the first item returned, clamped to `total`.
+    pub offset: u32,
+    /// Total number of participants across both sides, not just this page.
+    pub total: u32,
+}
+
+/// Refundable liabilities a cancellation of `market_id` would create.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CancelPreview {
+    pub refund_a: i128,
+    pub refund_b: i128,
+}
+
+/// Lifecycle class of a live squad pool as seen by the migration compatibility
+/// report. Every pool falls in exactly one class, whether it has been upgraded
+/// yet or not.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PoolMigrationState {
+    /// Not resolved: both sides still hold deposits, withdrawable pre-deadline.
+    Unresolved = 0,
+    /// Resolved as cancelled with refunds still unclaimed.
+    Cancelled = 1,
+    /// Resolved on a winning side with winner payouts still outstanding.
+    PartiallyClaimed = 2,
+    /// Resolved and fully drained: nothing is owed to anyone.
+    Settled = 3,
+}
+
+/// Version tag for the migration compatibility report. Bump if the report's
+/// shape changes so an operator can reject an unknown report.
+pub const MIGRATION_REPORT_VERSION: u32 = 1;
+
+/// Read-only compatibility snapshot for one live squad pool, used before and
+/// after an upgrade.
+///
+/// `outstanding_user_liability` is the amount the pool still owes to users:
+/// for an unresolved pool that is both pools (every deposit is still
+/// withdrawable), for a resolved pool it is the remaining escrow. The report
+/// never moves funds and never mutates state.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MigrationCompatibilityReport {
+    pub version: u32,
+    pub market_id: u64,
+    pub state: PoolMigrationState,
+    pub resolved: bool,
+    pub result: u32,
+    pub pool_a: i128,
+    pub pool_b: i128,
+    pub remaining_escrow: i128,
+    pub outstanding_user_liability: i128,
+    pub winner_claims: u32,
+    /// `false` when the stored market breaks an accounting invariant (for
+    /// example `remaining_escrow > pool_a + pool_b`, or a negative balance).
+    /// A report is still returned so an operator can see the corruption, but
+    /// an incompatible pool must not be migrated as-is.
+    pub compatible: bool,
+}
+
+/// Read-only settlement readiness for one market: whether it is already
+/// resolved, whether the oracle may resolve it now, whether pre-deadline
+/// withdrawals are still open, and the escrow still owed to winners.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SettlementReadiness {
+    pub resolved: bool,
+    pub oracle_ready: bool,
+    pub withdrawal_open: bool,
+    pub remaining_escrow: i128,
+}
+
+/// The policy limits `create_market` enforces, so clients can read them
+/// instead of probing live calls for failures.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SquadLimits {
+    pub max_fee_bps: u32,
+    pub min_duration: u64,
+    pub max_duration: u64,
+    pub max_question_bytes: u32,
+}
+
+/// Versioned, digest-bound settlement manifest. Binds the winning side, fee
+/// policy and pool totals so that every claim order can be checked against a
+/// single commitment, and so integer conservation (`pool_a + pool_b ==
+/// winners_payout_gross + fee_total + residual`) is verifiable exactly.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SettlementManifest {
+    pub version: u32,
+    pub result: u32,
+    pub fee_bps: u32,
+    pub pool_a: i128,
+    pub pool_b: i128,
+    pub liability_total: i128,
+    pub digest: soroban_sdk::BytesN<32>,
+}
+
 // ── Errors ───────────────────────────────────────────────────────────────────
+
+/// Storage schema version of the squad pool contract, exposed to indexers so
+/// they can refuse to interpret storage written under an unsupported layout.
+/// Bump only together with a storage migration.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// Lowest schema version an indexer built against this descriptor will accept.
+pub const MIN_SUPPORTED_SCHEMA_VERSION: u32 = 1;
+
+/// Bounded compatibility descriptor returned to indexers.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SchemaDescriptor {
+    pub schema_version: u32,
+    pub min_supported_version: u32,
+    /// Decimals of the atomic USDC unit every amount in storage is denominated in.
+    pub usdc_decimals: u32,
+}
 
 #[contracterror]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -218,6 +325,19 @@ pub enum Error {
     UnsupportedManifestVersion = 35,
     /// The settlement manifest digest does not match the bound market state.
     ManifestDigestMismatch = 36,
-    /// New market creation or deposits are blocked while the pool is paused.
-    Paused = 37,
+    /// A squad withdrawal was refused because the depositor has no position
+    /// in the pool. Distinct from `InsufficientUnlocked` and `IncompatibleState`.
+    NoPosition = 37,
+    /// A squad withdrawal was refused because the requested amount exceeds the
+    /// depositor's unlocked balance.
+    InsufficientUnlocked = 38,
+    /// A squad withdrawal was refused because the pool is in a state that does
+    /// not permit withdrawals (e.g. resolved or cancelled).
+    IncompatibleState = 39,
+    /// A client requested a schema interpretation this contract does not
+    /// support. Rejected rather than silently misread.
+    UnsupportedSchemaVersion = 40,
+    /// `get_entitlements_page` was called with a `limit` above
+    /// [`MAX_ENTITLEMENT_PAGE`]. Refused before reading any entitlement.
+    PageTooLarge = 41,
 }

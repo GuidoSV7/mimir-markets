@@ -11,7 +11,7 @@ import {
   didUserWinVS,
   getVSUserWinAmount,
   type VSData,
-} from "@/lib/contract/legacy";
+} from "@/lib/contract";
 import type { VSCacheFreshness } from "@/lib/vs-freshness";
 import { mergePendingVS } from "@/lib/pending-vs";
 import { applyExploreFilters } from "@/lib/exploreFilters";

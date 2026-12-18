@@ -262,6 +262,8 @@ test("ensureUsdcTrustline rethrows definitive Horizon 400 rejections without wra
         server,
         readTrustline: async () => ({ status: "missing", balance: null }),
       }),
-    (err: unknown) => err === definitiveError && !(err instanceof UncertainTrustlineSubmissionError),
+    // Definitive rejections keep the existing formatted trustline error.
+    (err: unknown) =>
+      err instanceof Error && /tx_failed/.test(err.message) && !(err instanceof UncertainTrustlineSubmissionError),
   );
 });

@@ -43,8 +43,9 @@ function slugify(name: string): string {
   return name.toLowerCase().trim().replace(/[^a-z0-9]+/g, "-").replace(/^-|-+$/g, "").slice(0, 60);
 }
 
+
 export async function GET(req: NextRequest) {
-  const gate = authorizeRequest("public_read", { route: "/api/baskets", ip: clientIpFrom(req.headers) });
+  const gate = await authorizeRequest("public_read", { route: "/api/baskets", ip: clientIpFrom(req.headers) });
   if (!gate.allowed && gate.error) {
     return NextResponse.json(gate.error.body, { status: gate.error.status, headers: gate.error.headers });
   }
@@ -53,7 +54,7 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const gate = authorizeRequest("public_read", { route: "/api/baskets", ip: clientIpFrom(req.headers) });
+  const gate = await authorizeRequest("public_read", { route: "/api/baskets", ip: clientIpFrom(req.headers) });
   if (!gate.allowed && gate.error) {
     return NextResponse.json(gate.error.body, { status: gate.error.status, headers: gate.error.headers });
   }

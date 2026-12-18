@@ -714,11 +714,11 @@ export function buildAgentSuccessExamples(): PublishedResponseExample[] {
 export function buildAgentErrorExamples(): PublishedResponseExample[] {
   const MESSAGES: Record<ApiErrorCode, string> = {
     invalid_request: "invalid JSON",
-    invalid_cursor: "pagination cursor does not match this request",
     invalid_signature: "signature rejected",
     unsupported_version: `unsupported version; only ${AGENT_API_VERSION} is served`,
     payload_too_large: `payload exceeds ${MAX_SIGNED_REQUEST_PAYLOAD_BYTES} bytes`,
     idempotency_conflict: "idempotency key was already used with a different body",
+    invalid_cursor: "cursor does not match this query; restart pagination from the first page",
     unauthenticated: "API key revoked",
     nonce_reused: "signed agent envelope was already used; generate a fresh nonce",
     request_expired: "signed timestamp outside allowed window",
@@ -727,6 +727,7 @@ export function buildAgentErrorExamples(): PublishedResponseExample[] {
     agent_revoked: "agent is revoked",
     agent_paused: "stake is temporarily paused",
     not_found: "agent not found",
+    precondition_failed: "resource changed since it was read; re-read it and retry with the new validator",
     conflict: "agent already registered",
     rate_limited: "Rate limit exceeded",
     budget_exhausted: "period allowance exhausted; wait for the next period",
