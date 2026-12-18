@@ -106,6 +106,7 @@ pub fn create_claim(env: &Env, creator: Address, params: CreateParams) -> Result
     let category = claim.category.clone();
     storage::set_claim(env, id, &claim);
     storage::set_challengers(env, id, &Vec::new(env));
+    storage::append_creator_claim(env, &creator, id);
 
     events::EscrowSeeded {
         id,

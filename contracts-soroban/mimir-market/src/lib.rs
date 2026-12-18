@@ -11,6 +11,7 @@
 
 mod admin;
 mod claims;
+pub mod contract;
 mod escrow;
 mod fees;
 pub mod events;
@@ -59,3 +60,5 @@ mod test_budgets;
 mod test_resolution_expiration_policy;
 #[cfg(test)]
 mod test_fee_policy_compat;
+mod test_creator_index;
+mod test_payout_preview_completeness;

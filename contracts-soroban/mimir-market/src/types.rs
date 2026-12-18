@@ -517,6 +517,44 @@ pub struct ResolutionExpirationPolicy {
     pub max_confidence: u32,
 }
 
+/// Completeness and aggregate liability for a payout preview across claim history.
+///
+/// When claim history is read across a paginated window, truncated slice, or
+/// sparse set of IDs, the preview aggregates liabilities across observed claims
+/// while explicitly reporting whether all observations were accounted for.
+///
+/// Invariant: `verified_total_liability` is `Some(amount)` ONLY when
+/// `is_complete` is true (`missing_observations == 0` and not truncated).
+/// An incomplete aggregate is NEVER presented as a verified total liability.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PayoutPreview {
+    /// Aggregate liability computed across all observed claims in the window/slice.
+    pub aggregate_liability: i128,
+    /// Verified total liability across full claim history. Populated (`Some`)
+    /// ONLY when the preview is complete (no truncation, no missing observations).
+    /// `None` when the preview is incomplete so an incomplete aggregate is never
+    /// presented as a verified total liability.
+    pub verified_total_liability: Option<i128>,
+    /// Aggregate gross payouts across observed claims.
+    pub aggregate_gross: i128,
+    /// Aggregate fees across observed claims.
+    pub aggregate_fees: i128,
+    /// Aggregate net payouts across observed claims.
+    pub aggregate_net: i128,
+    /// Number of claims successfully observed and included in this preview.
+    pub observed_count: u32,
+    /// Total number of claims in the creator's history or requested scope.
+    pub total_claims: u32,
+    /// Number of unobserved claims (either truncated beyond the window or
+    /// missing from storage). Marked explicitly so callers can detect omissions.
+    pub missing_observations: u32,
+    /// True if the history slice was truncated by offset or limit.
+    pub is_truncated: bool,
+    /// True ONLY if all claims in history were observed and accounted for.
+    pub is_complete: bool,
+}
+
 // ── Errors ───────────────────────────────────────────────────────────────────
 
 #[contracterror]
@@ -597,4 +635,6 @@ pub enum Error {
     /// longer the active policy. The stale change is rejected and the active
     /// policy and all balances are left untouched.
     StaleFeePolicyRevision = 48,
+    /// The contract is paused for this operation.
+    Paused = 49,
 }
