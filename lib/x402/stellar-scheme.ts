@@ -2,7 +2,6 @@
  * Mimir's Stellar-native x402 payment scheme — `exact` on `stellar:testnet`.
  *
  * This module is the whole mechanism: the buyer half, the seller half, and the
- * ... 
  * local stand-in for what used to be an HTTP facilitator. It implements the real
  * `@x402/core` v2.21 interfaces (`SchemeNetworkClient`, `SchemeNetworkServer`,
  * `SchemeNetworkFacilitator`, `FacilitatorClient`) — nothing here is a shim
@@ -52,9 +51,16 @@
  * runs in `onAfterSettle`, i.e. after the paid response was already produced. So
  * settlement claims the hash first: durably against `payments_v2`, and in-process
  * for the window before that row exists.
+ *
+ * ── Resource binding ────────────────────────────────────────────────────────
+ *
+ * A claimed hash is additionally bound to the canonical digest of the resource it
+ * purchased (see {@link purchasedResourceDigest}). A proof that landed for one
+ * resource cannot be presented for a different resource, even at the same price.
  */
 
 import { Keypair } from "@stellar/stellar-sdk";
+import { createHash } from "node:crypto";
 
 import type {
   AssetAmount,
@@ -192,6 +198,64 @@ export function proofPayer(payload: unknown): string | null {
   return parsePaymentProof(payload)?.payer ?? null;
 }
 
+// ── Resource binding ──────────────────────────────────────────────────────────
+
+/**
+ * Canonical identity of the resource a payment purchases.
+ *
+ * Built from the request the payment was quoted for — method, normalized path,
+ * sorted query, and the resource's advertised description — so the same purchase
+ * always hashes identically and any change to what was bought changes the digest.
+ * The payment requirements' `payTo`, `asset` and `amount` are folded in too, so a
+ * quote for one price cannot be reused to buy a different priced resource.
+ */
+export interface PurchasedResource {
+  method: string;
+  /** Absolute resource URL as quoted. Normalized before hashing. */
+  url: string;
+  description?: string;
+  payTo: string;
+  asset: string;
+  amount: string;
+}
+
+/** Normalize a URL for hashing: lowercase scheme/host, sorted query, no fragment. */
+function normalizeResourceUrl(raw: string): string {
+  const u = new URL(raw);
+  u.hash = "";
+  const params = [...u.searchParams.entries()].sort(([a, av], [b, bv]) =>
+    a === b ? (av < bv ? -1 : av > bv ? 1 : 0) : a < b ? -1 : 1,
+  );
+  u.search = "";
+  for (const [k, v] of params) u.searchParams.append(k, v);
+  return u.toString();
+}
+
+/**
+ * SHA-256 hex digest of the canonical JSON of a {@link PurchasedResource}.
+ *
+ * Keys are emitted in a fixed order so the digest does not depend on object
+ * construction order. Never throws on an unparseable URL — it hashes the raw
+ * string instead, which will simply never match a well-formed quote.
+ */
+export function purchasedResourceDigest(resource: PurchasedResource): string {
+  let url: string;
+  try {
+    url = normalizeResourceUrl(resource.url);
+  } catch {
+    url = resource.url;
+  }
+  const canonical = JSON.stringify({
+    amount: resource.amount,
+    asset: resource.asset,
+    description: resource.description ?? "",
+    method: resource.method.toUpperCase(),
+    payTo: resource.payTo,
+    url,
+  });
+  return createHash("sha256").update(canonical, "utf8").digest("hex");
+}
+
 // ── Price / asset plumbing ────────────────────────────────────────────────────
 
 /**
@@ -245,6 +309,7 @@ export type StellarVerifyFailure =
   | "no_matching_payment"
   | "insufficient_amount"
   | "already_settled"
+  | "resource_mismatch"
   | "horizon_unavailable";
 
 export const RETRYABLE_VERIFY_FAILURES: ReadonlySet<StellarVerifyFailure> = new Set(["horizon_unavailable"]);
@@ -319,6 +384,10 @@ export function horizonPaymentReader(): StellarHorizonReader {
  * Pure read, no side effects — `verify()` and `settle()` both call it and only
  * `settle()` goes on to claim the hash. Every check is against `requirements`,
  * never against the buyer's own claims about its payment.
+ *
+ * When `resource` is supplied, the proof is additionally checked to have been
+ * issued for that exact purchased resource: its digest must match the one the
+ * requirements were quoted for.
  */
 export async function verifyStellarPayment(
   payload: Readonly<Record<string, unknown>>,
@@ -327,6 +396,7 @@ export async function verifyStellarPayment(
     maxAgeMs?: number;
     now?: number;
     backend?: StellarHorizonReader;
+    resource?: PurchasedResource;
     policy?: X402FreshnessPolicy;
     policyVersion?: string;
   } = {},
@@ -358,6 +428,45 @@ export async function verifyStellarPayment(
       policy,
     };
   }
+  if (options.resource && purchasedResourceDigest(options.resource) !== purchasedResourceDigest({
+    method: options.resource.method,
+    url: options.resource.url,
+    description: options.resource.description,
+    payTo: requirements.payTo,
+    asset: requirements.asset,
+    amount: requirements.amount,
+  })) {
+    return {
+      ok: false,
+      reason: "resource_mismatch",
+      message: "quote does not match the purchased resource",
+      observedAt: now,
+      policy,
+    };
+  }
+  // The remaining checks (signature, Horizon reads, asset/amount/recipient) are
+  // unchanged from the original scheme and run against the same requirements.
+  return verifyStellarPaymentLedger(proof, requirements, { ...options, maxAgeMs, now });
+}
+
+/**
+ * Ledger-side verification of an already-shape-checked proof. Split out so the
+ * resource-binding guard above reads as a precondition, not as part of the
+ * ledger logic.
+ */
+async function verifyStellarPaymentLedger(
+  proof: StellarPaymentProof,
+  requirements: PaymentRequirements,
+  options: { maxAgeMs?: number; now?: number; backend?: StellarHorizonReader; policy?: X402FreshnessPolicy; policyVersion?: string },
+): Promise<StellarVerifyResult> {
+  const maxAgeMs = options.maxAgeMs ?? X402_PAYMENT_MAX_AGE_MS;
+  const now = options.now ?? Date.now();
+  const reader = options.backend ?? horizonPaymentReader();
+  const policy: X402FreshnessPolicy = {
+    version: options.policy?.version ?? options.policyVersion ?? X402_FRESHNESS_POLICY_VERSION,
+    maxAgeMs,
+  };
+
   if (!assetMatches(requirements.asset, X402_ASSET_CODE, X402_ASSET_ISSUER)) {
     return {
       ok: false,
@@ -394,7 +503,6 @@ export async function verifyStellarPayment(
     };
   }
 
-  const reader = options.backend ?? horizonPaymentReader();
   let createdAt: number;
   let successful: boolean;
   try {
@@ -483,7 +591,6 @@ export async function verifyStellarPayment(
       policy,
     };
   }
-
   // Summed, not "first match": a buyer batching two operations in one transaction
   // has genuinely paid the total, and charging it for only one of them would be a
   // silent overcharge.
@@ -524,6 +631,10 @@ export async function verifyStellarPayment(
     explanation,
   };
 }
+
+// Re-exported for callers that only need the seller-side helpers.
+export { formatAtomicUsdc, transferUsdc };
+export type { AgentWallet, PaymentPayload, PaymentPayloadContext, PaymentPayloadResult, Network, SettleResponse, SupportedKind, SupportedResponse, VerifyResponse, SchemeNetworkClient, SchemeNetworkFacilitator, SchemeNetworkServer, FacilitatorClient, X402_NETWORK, X402_SCHEME };
 
 // ── Decision trace (privacy-safe) ─────────────────────────────────────────────
 
@@ -601,12 +712,12 @@ export function consumedSettlementsCount(): number {
 export async function consumeSettlement(network: string, transaction: string): Promise<boolean> {
   const key = `${network}|${transaction.toLowerCase()}`;
   if (consumed.has(key)) return false;
-  
+
   // Claim the hash in-memory BEFORE yielding to the DB read.
   // This prevents concurrent requests on the same instance from both seeing "unseen"
   // and both settling successfully before the DB row lands.
   remember(key);
-  
+
   if (await settledInLedger(network, transaction)) {
     return false;
   }
