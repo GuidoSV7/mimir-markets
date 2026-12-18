@@ -15,6 +15,12 @@
  *
  * Positions already taken are excluded, so a mirror is never offered twice and
  * re-following does not duplicate anything.
+ *
+ * Each pending mirror preview is bound to a versioned basket composition snapshot
+ * and its canonical SHA-256 digest (`compositionVersion`, `compositionDigest`).
+ * When a basket's member identities or weights change materially from the snapshot
+ * the follower reviewed, pending mirror previews for that basket are invalidated
+ * until the follower reviews the updated composition.
  */
 
 import "server-only";
@@ -28,6 +34,17 @@ import {
   type FollowerPosition,
   previewFollowerMirrorExposure,
 } from "@/lib/baskets";
+import {
+  basketCompositionDigest,
+  compareBasketCompositions,
+  createBasketCompositionSnapshot,
+  DEFAULT_MATERIAL_COMPOSITION_DRIFT_BPS,
+  verifyBasketCompositionSnapshot,
+  type BasketCompositionDiff,
+  type BasketCompositionMember,
+  type BasketCompositionSnapshot,
+} from "@/lib/baskets";
+import { isHash32Hex } from "@/lib/content-hash";
 import { allBasketDefinitions } from "./basket-directory";
 import { listDirectoryAgents } from "./agent-directory";
 import { parseAddressParam } from "./api-validation";
@@ -52,12 +69,95 @@ export interface PendingMirror {
   remainingBudgetAtomic: string;
   requiresUserSignature: true;
   delegatedAuthority: false;
+  /** Version of the basket composition snapshot this preview was built from. */
+  compositionVersion: number;
+  /** Canonical SHA-256 digest binding the basket's member identities and weights. */
+  compositionDigest: string;
 }
+
+export interface MirrorQueueBasketDefinition {
+  id: string;
+  name: string;
+  members: Array<{ agentId: string; weightBps: number }>;
+  /** Monotonic composition version; defaults to 1 when omitted. */
+  version?: number;
+  createdAt?: number;
+  /** Optional pre-built composition snapshot to verify against live members. */
+  compositionSnapshot?: BasketCompositionSnapshot;
+}
+
+export interface BasketCompositionReviewPin {
+  basketId?: string;
+  version?: number;
+  compositionDigest: string;
+  members?: readonly BasketCompositionMember[];
+  materialDriftBps?: number;
+}
+
+export type ReviewedBasketComposition =
+  | BasketCompositionSnapshot
+  | BasketCompositionReviewPin
+  | string;
+
+export type MirrorInvalidationReason =
+  | "basket_not_found"
+  | "invalid_basket_composition"
+  | "invalid_reviewed_snapshot"
+  | "version_regression"
+  | "composition_digest_mismatch"
+  | "members_changed"
+  | "member_removed"
+  | "weights_changed_materially";
+
+export interface InvalidatedBasketComposition {
+  basketId: string;
+  reason: MirrorInvalidationReason;
+  reviewedVersion?: number;
+  currentVersion?: number;
+  reviewedDigest?: string;
+  currentDigest?: string;
+  diff?: BasketCompositionDiff;
+}
+
+export interface InvalidatedMirrorPreview {
+  mirror: PendingMirror;
+  reason: MirrorInvalidationReason;
+  currentVersion?: number;
+  currentDigest?: string;
+  diff?: BasketCompositionDiff;
+}
+
+export interface ValidateMirrorPreviewsResult {
+  valid: PendingMirror[];
+  invalidated: InvalidatedMirrorPreview[];
+}
+
+export interface MirrorQueueOptions {
+  /**
+   * Per-basket composition snapshots or digest pins the follower has reviewed.
+   * When a basket's live composition changes materially from the reviewed snapshot,
+   * pending mirror previews for that basket are invalidated.
+   */
+  reviewedCompositions?: Record<string, ReviewedBasketComposition>;
+  /**
+   * Weight-change threshold in basis points considered material when member
+   * identities are unchanged. Defaults to DEFAULT_MATERIAL_COMPOSITION_DRIFT_BPS (1 bps).
+   */
+  materialDriftBps?: number;
+}
+
+export interface MirrorReviewQueueResult {
+  mirrors: PendingMirror[];
+  snapshots: Record<string, BasketCompositionSnapshot>;
+  invalidated: InvalidatedBasketComposition[];
+}
+
+/** The data sources the queue is built from, injectable for testing. */
 
 /** The data sources the queue is built from, injectable for testing. */
 export interface MirrorQueueDependencies {
   listSubscriptions: (wallet: string) => Promise<string[]>;
-  listDefinitions: () => Promise<Array<{ id: string; name: string; members: Array<{ agentId: string; weightBps: number }> }>>;
+  listDefinitions: () => Promise<MirrorQueueBasketDefinition[]>;
   listAgents: () => Promise<Array<{ id: string; displayName: string; address: string }>>;
   listOpenClaims: () => Promise<Array<{
     id: number;
@@ -74,6 +174,8 @@ export interface MirrorQueueDependencies {
    */
   listClosedClaims?: () => Promise<Array<{ id: number; question?: string | null; deadline: number; creator?: string | null }>>;
   listFollowerPositions?: (wallet: string) => Promise<FollowerPosition[]>;
+  listReviewedCompositions?: (wallet: string) => Promise<Record<string, ReviewedBasketComposition>>;
+  materialDriftBps?: number;
 }
 
 const defaultDependencies: MirrorQueueDependencies = {
@@ -86,6 +188,211 @@ const defaultDependencies: MirrorQueueDependencies = {
   listClosedClaims: () =>
     getClaimsByFilter({ states: ["resolved", "settled"], orderBy: "deadline_desc", limit: 50 }),
 };
+
+function resolveLiveSnapshot(
+  definition: MirrorQueueBasketDefinition,
+  capturedAtMs: number,
+): BasketCompositionSnapshot | null {
+  let snapshot: BasketCompositionSnapshot;
+  try {
+    snapshot = createBasketCompositionSnapshot({
+      basketId: definition.id,
+      members: definition.members,
+      version: definition.version ?? definition.compositionSnapshot?.version ?? 1,
+      capturedAt:
+        definition.createdAt ??
+        definition.compositionSnapshot?.capturedAt ??
+        capturedAtMs,
+      previousDigest: definition.compositionSnapshot?.previousDigest ?? null,
+      requireFullAllocation: false,
+    });
+  } catch {
+    return null;
+  }
+
+  if (definition.compositionSnapshot) {
+    const verdict = verifyBasketCompositionSnapshot(definition.compositionSnapshot, {
+      requireFullAllocation: false,
+    });
+    if (
+      !verdict.ok ||
+      definition.compositionSnapshot.basketId !== snapshot.basketId ||
+      definition.compositionSnapshot.version !== snapshot.version ||
+      definition.compositionSnapshot.compositionDigest !== snapshot.compositionDigest
+    ) {
+      return null;
+    }
+  }
+
+  return snapshot;
+}
+
+function evaluateReviewedComposition(
+  basketId: string,
+  reviewed: ReviewedBasketComposition,
+  liveSnapshot: BasketCompositionSnapshot,
+  defaultMaterialDriftBps: number,
+): InvalidatedBasketComposition | null {
+  if (typeof reviewed === "string") {
+    const reviewedDigest = reviewed.trim();
+    if (!isHash32Hex(reviewedDigest)) {
+      return {
+        basketId,
+        reason: "invalid_reviewed_snapshot",
+        currentVersion: liveSnapshot.version,
+        currentDigest: liveSnapshot.compositionDigest,
+      };
+    }
+    if (reviewedDigest.toLowerCase() !== liveSnapshot.compositionDigest) {
+      return {
+        basketId,
+        reason: "composition_digest_mismatch",
+        reviewedDigest: reviewedDigest.toLowerCase(),
+        currentVersion: liveSnapshot.version,
+        currentDigest: liveSnapshot.compositionDigest,
+      };
+    }
+    return null;
+  }
+
+  if (!reviewed || typeof reviewed !== "object") {
+    return {
+      basketId,
+      reason: "invalid_reviewed_snapshot",
+      currentVersion: liveSnapshot.version,
+      currentDigest: liveSnapshot.compositionDigest,
+    };
+  }
+
+  if (
+    reviewed.basketId !== undefined &&
+    reviewed.basketId.trim() !== "" &&
+    reviewed.basketId.trim() !== basketId
+  ) {
+    return {
+      basketId,
+      reason: "invalid_reviewed_snapshot",
+      currentVersion: liveSnapshot.version,
+      currentDigest: liveSnapshot.compositionDigest,
+    };
+  }
+
+  const rawDigest =
+    typeof reviewed.compositionDigest === "string"
+      ? reviewed.compositionDigest.trim()
+      : "";
+  if (!isHash32Hex(rawDigest)) {
+    return {
+      basketId,
+      reason: "invalid_reviewed_snapshot",
+      currentVersion: liveSnapshot.version,
+      currentDigest: liveSnapshot.compositionDigest,
+    };
+  }
+  const reviewedDigest = rawDigest.toLowerCase();
+
+  if (reviewed.version !== undefined) {
+    if (!Number.isSafeInteger(reviewed.version) || reviewed.version < 1) {
+      return {
+        basketId,
+        reason: "invalid_reviewed_snapshot",
+        reviewedDigest,
+        currentVersion: liveSnapshot.version,
+        currentDigest: liveSnapshot.compositionDigest,
+      };
+    }
+    if (liveSnapshot.version < reviewed.version) {
+      return {
+        basketId,
+        reason: "version_regression",
+        reviewedVersion: reviewed.version,
+        currentVersion: liveSnapshot.version,
+        reviewedDigest,
+        currentDigest: liveSnapshot.compositionDigest,
+      };
+    }
+  }
+
+  const thresholdBps =
+    ("materialDriftBps" in reviewed && reviewed.materialDriftBps !== undefined
+      ? reviewed.materialDriftBps
+      : undefined) ?? defaultMaterialDriftBps;
+
+  if (
+    !Number.isInteger(thresholdBps) ||
+    thresholdBps < 1 ||
+    thresholdBps > 10_000
+  ) {
+    return {
+      basketId,
+      reason: "invalid_reviewed_snapshot",
+      reviewedVersion: reviewed.version,
+      currentVersion: liveSnapshot.version,
+      reviewedDigest,
+      currentDigest: liveSnapshot.compositionDigest,
+    };
+  }
+
+  if (reviewed.members !== undefined) {
+    let computedReviewedDigest: string;
+    try {
+      computedReviewedDigest = basketCompositionDigest(reviewed.members);
+    } catch {
+      return {
+        basketId,
+        reason: "invalid_reviewed_snapshot",
+        reviewedVersion: reviewed.version,
+        currentVersion: liveSnapshot.version,
+        reviewedDigest,
+        currentDigest: liveSnapshot.compositionDigest,
+      };
+    }
+
+    if (computedReviewedDigest !== reviewedDigest) {
+      return {
+        basketId,
+        reason: "invalid_reviewed_snapshot",
+        reviewedVersion: reviewed.version,
+        currentVersion: liveSnapshot.version,
+        reviewedDigest,
+        currentDigest: liveSnapshot.compositionDigest,
+      };
+    }
+
+    const diff = compareBasketCompositions(reviewed.members, liveSnapshot.members, {
+      materialDriftBps: thresholdBps,
+    });
+    if (diff.materialChange) {
+      return {
+        basketId,
+        reason:
+          diff.reason === "members_changed"
+            ? "members_changed"
+            : "weights_changed_materially",
+        reviewedVersion: reviewed.version,
+        currentVersion: liveSnapshot.version,
+        reviewedDigest,
+        currentDigest: liveSnapshot.compositionDigest,
+        diff,
+      };
+    }
+
+    return null;
+  }
+
+  if (reviewedDigest !== liveSnapshot.compositionDigest) {
+    return {
+      basketId,
+      reason: "composition_digest_mismatch",
+      reviewedVersion: reviewed.version,
+      currentVersion: liveSnapshot.version,
+      reviewedDigest,
+      currentDigest: liveSnapshot.compositionDigest,
+    };
+  }
+
+  return null;
+}
 
 /**
  * Why a mirror suggestion is no longer actionable.
@@ -164,6 +471,10 @@ export interface MirrorQueueResult {
   following: string[];
   /** Bounded failure summary when status === "incomplete"; null otherwise. */
   failureSummary: MirrorQueueFailureSummary | null;
+  /** Live composition snapshots for baskets whose mirrors were offered. */
+  snapshots: Record<string, BasketCompositionSnapshot>;
+  /** Baskets whose composition changed materially since the follower reviewed it. */
+  invalidated: InvalidatedBasketComposition[];
 }
 
 export const MAX_MIRROR_QUEUE_FAILURES = 10;
@@ -231,6 +542,10 @@ function stakeAtomicOf(position: { stake: number; stakeAtomic?: string | bigint 
  * subscriber's per-market budget, or following a basket would just be following
  * whichever member happened to act first.
  *
+ * When the follower has a pinned/reviewed composition snapshot for a basket and
+ * the basket's composition has since changed materially, previews for that basket
+ * are invalidated and excluded from the returned list.
+ *
  * Kept for callers that only need the mirror array; use `pendingMirrorQueueFor`
  * when you need to distinguish empty results from unavailable sources.
  */
@@ -238,8 +553,23 @@ export async function pendingMirrorsFor(
   subscriber: string,
   perMarketUsdc: Record<string, number> = {},
   dependencies: MirrorQueueDependencies = defaultDependencies,
+  options: MirrorQueueOptions = {},
 ): Promise<PendingMirror[]> {
-  return (await pendingMirrorQueueFor(subscriber, perMarketUsdc, dependencies)).mirrors;
+  return (await pendingMirrorQueueFor(subscriber, perMarketUsdc, dependencies, options)).mirrors;
+}
+
+/**
+ * Compute pending mirror previews alongside versioned composition snapshots and
+ * any baskets invalidated due to material composition changes since follower review.
+ */
+export async function reviewPendingMirrorsFor(
+  subscriber: string,
+  perMarketUsdc: Record<string, number> = {},
+  dependencies: MirrorQueueDependencies = defaultDependencies,
+  options: MirrorQueueOptions = {},
+): Promise<MirrorReviewQueueResult> {
+  const result = await pendingMirrorQueueFor(subscriber, perMarketUsdc, dependencies, options);
+  return { mirrors: result.mirrors, snapshots: result.snapshots, invalidated: result.invalidated };
 }
 
 /**
@@ -250,8 +580,9 @@ export async function classifyMirrorsFor(
   subscriber: string,
   perMarketUsdc: Record<string, number> = {},
   dependencies: MirrorQueueDependencies = defaultDependencies,
+  options: MirrorQueueOptions = {},
 ): Promise<MirrorEligibilityResult> {
-  const result = await pendingMirrorQueueFor(subscriber, perMarketUsdc, dependencies);
+  const result = await pendingMirrorQueueFor(subscriber, perMarketUsdc, dependencies, options);
   return { pending: result.mirrors, ineligible: result.ineligible };
 }
 
@@ -272,6 +603,7 @@ export async function pendingMirrorQueueFor(
   subscriber: string,
   perMarketUsdc: Record<string, number> = {},
   dependencies: MirrorQueueDependencies = defaultDependencies,
+  options: MirrorQueueOptions = {},
 ): Promise<MirrorQueueResult> {
   // Strkey check, and the address is then used verbatim throughout. The EVM regex
   // this replaced rejected every Stellar address, so the mirror queue was empty
@@ -286,6 +618,8 @@ export async function pendingMirrorQueueFor(
       ineligible: [],
       following: [],
       failureSummary: null,
+      snapshots: {},
+      invalidated: [],
     };
   }
 
@@ -318,6 +652,8 @@ export async function pendingMirrorQueueFor(
       ineligible: [],
       following: [],
       failureSummary: buildFailureSummary(recordedFailures, failedSources, totalFailures),
+      snapshots: {},
+      invalidated: [],
     };
   }
 
@@ -329,6 +665,8 @@ export async function pendingMirrorQueueFor(
       ineligible: [],
       following: [],
       failureSummary: null,
+      snapshots: {},
+      invalidated: [],
     };
   }
 
@@ -353,24 +691,54 @@ export async function pendingMirrorQueueFor(
       ? openClaimsResult.value
       : (recordFailure("open_claims", openClaimsResult.reason), []);
 
+  // A failed review lookup leaves no pin, so mirrors are offered against the live
+  // composition, which is exactly what each preview's digest then binds.
+  const depReviewed = dependencies.listReviewedCompositions
+    ? await dependencies.listReviewedCompositions(wallet).catch(() => ({}))
+    : {};
+  const reviewedCompositions: Record<string, ReviewedBasketComposition> = {
+    ...depReviewed,
+    ...(options.reviewedCompositions ?? {}),
+  };
+  const materialDriftBps =
+    options.materialDriftBps ?? dependencies.materialDriftBps ?? DEFAULT_MATERIAL_COMPOSITION_DRIFT_BPS;
+
   const agentById = new Map(directory.map((agent) => [agent.id, agent]));
-  const nowSeconds = Math.floor(Date.now() / 1000);
+  const nowMs = Date.now();
+  const nowSeconds = Math.floor(nowMs / 1000);
 
   const pending: PendingMirror[] = [];
   const seenClaims = new Set<number>();
   const ineligible: IneligibleMirror[] = [];
-  // One ineligible entry per (basket, claim).
+  const snapshots: Record<string, BasketCompositionSnapshot> = {};
+  const invalidated: InvalidatedBasketComposition[] = [];
   // Cache challenger lookups per claim so shared claims across multiple baskets
   // are queried once and failures are not double-counted.
   const challengersByClaim = new Map<
     number,
     { ok: true; challengers: Array<{ address: string; stake: number; stakeAtomic?: string | bigint }> } | { ok: false }
   >();
+  // One ineligible entry per (basket, claim).
   const classified = new Set<string>();
 
   for (const basketId of subscribed) {
     const definition = definitions.find((candidate) => candidate.id === basketId);
     if (!definition) continue;
+
+    const liveSnapshot = resolveLiveSnapshot(definition, nowMs);
+    if (!liveSnapshot) {
+      invalidated.push({ basketId, reason: "invalid_basket_composition" });
+      continue;
+    }
+    const reviewed = reviewedCompositions[basketId];
+    if (reviewed !== undefined) {
+      const invalidation = evaluateReviewedComposition(basketId, reviewed, liveSnapshot, materialDriftBps);
+      if (invalidation) {
+        invalidated.push(invalidation);
+        continue;
+      }
+    }
+    snapshots[basketId] = liveSnapshot;
     const budget = perMarketUsdc[basketId] ?? 2;
 
     const markIneligible = (
@@ -483,6 +851,8 @@ export async function pendingMirrorQueueFor(
           remainingBudgetAtomic,
           requiresUserSignature: true,
           delegatedAuthority: false,
+          compositionVersion: liveSnapshot.version,
+          compositionDigest: liveSnapshot.compositionDigest,
         });
         break; // one mirror per claim: the basket takes a side, not several
       }
@@ -501,6 +871,8 @@ export async function pendingMirrorQueueFor(
       ineligible,
       following: subscribed,
       failureSummary: buildFailureSummary(recordedFailures, failedSources, totalFailures),
+      snapshots,
+      invalidated,
     };
   }
 
@@ -511,6 +883,8 @@ export async function pendingMirrorQueueFor(
     ineligible,
     following: subscribed,
     failureSummary: null,
+    snapshots,
+    invalidated,
   };
 }
 
@@ -690,4 +1064,210 @@ export async function previewFollowerMirrors(args: {
       policy,
     });
   });
+}
+
+/**
+ * Validate previously generated pending mirror previews against the latest
+ * basket definitions, invalidating any preview whose basket composition has
+ * changed materially.
+ */
+export function validatePendingMirrorPreviews(
+  previews: readonly PendingMirror[],
+  definitions: readonly MirrorQueueBasketDefinition[],
+  options: MirrorQueueOptions = {},
+): ValidateMirrorPreviewsResult {
+  const defaultDriftBps =
+    options.materialDriftBps ?? DEFAULT_MATERIAL_COMPOSITION_DRIFT_BPS;
+  const defById = new Map(definitions.map((d) => [d.id, d]));
+  const nowMs = Date.now();
+
+  const valid: PendingMirror[] = [];
+  const invalidated: InvalidatedMirrorPreview[] = [];
+
+  for (const preview of previews) {
+    const definition = defById.get(preview.basketId);
+    if (!definition) {
+      invalidated.push({
+        mirror: preview,
+        reason: "basket_not_found",
+      });
+      continue;
+    }
+
+    const liveSnapshot = resolveLiveSnapshot(definition, nowMs);
+    if (!liveSnapshot) {
+      invalidated.push({
+        mirror: preview,
+        reason: "invalid_basket_composition",
+      });
+      continue;
+    }
+
+    if (
+      !isHash32Hex(preview.compositionDigest) ||
+      !Number.isSafeInteger(preview.compositionVersion) ||
+      preview.compositionVersion < 1 ||
+      !Number.isInteger(preview.weightBps) ||
+      preview.weightBps <= 0
+    ) {
+      invalidated.push({
+        mirror: preview,
+        reason: "invalid_reviewed_snapshot",
+        currentVersion: liveSnapshot.version,
+        currentDigest: liveSnapshot.compositionDigest,
+      });
+      continue;
+    }
+
+    const previewDigest = preview.compositionDigest.toLowerCase();
+
+    if (liveSnapshot.version < preview.compositionVersion) {
+      invalidated.push({
+        mirror: preview,
+        reason: "version_regression",
+        currentVersion: liveSnapshot.version,
+        currentDigest: liveSnapshot.compositionDigest,
+      });
+      continue;
+    }
+
+    const currentMember = liveSnapshot.members.find(
+      (member) => member.agentId === preview.agentId,
+    );
+    if (!currentMember) {
+      invalidated.push({
+        mirror: preview,
+        reason: "member_removed",
+        currentVersion: liveSnapshot.version,
+        currentDigest: liveSnapshot.compositionDigest,
+      });
+      continue;
+    }
+
+    const reviewed = options.reviewedCompositions?.[preview.basketId];
+    const thresholdBps =
+      (typeof reviewed === "object" &&
+      reviewed !== null &&
+      "materialDriftBps" in reviewed &&
+      reviewed.materialDriftBps !== undefined
+        ? reviewed.materialDriftBps
+        : undefined) ?? defaultDriftBps;
+
+    if (
+      !Number.isInteger(thresholdBps) ||
+      thresholdBps < 1 ||
+      thresholdBps > 10_000
+    ) {
+      invalidated.push({
+        mirror: preview,
+        reason: "invalid_reviewed_snapshot",
+        currentVersion: liveSnapshot.version,
+        currentDigest: liveSnapshot.compositionDigest,
+      });
+      continue;
+    }
+
+    if (
+      typeof reviewed === "object" &&
+      reviewed !== null &&
+      reviewed.members !== undefined
+    ) {
+      let reviewedDigest: string;
+      try {
+        reviewedDigest = basketCompositionDigest(reviewed.members);
+      } catch {
+        invalidated.push({
+          mirror: preview,
+          reason: "invalid_reviewed_snapshot",
+          currentVersion: liveSnapshot.version,
+          currentDigest: liveSnapshot.compositionDigest,
+        });
+        continue;
+      }
+
+      if (
+        reviewedDigest !== previewDigest ||
+        (typeof reviewed.compositionDigest === "string" &&
+          reviewed.compositionDigest.trim().toLowerCase() !== previewDigest)
+      ) {
+        invalidated.push({
+          mirror: preview,
+          reason: "invalid_reviewed_snapshot",
+          currentVersion: liveSnapshot.version,
+          currentDigest: liveSnapshot.compositionDigest,
+        });
+        continue;
+      }
+
+      const diff = compareBasketCompositions(
+        reviewed.members,
+        liveSnapshot.members,
+        { materialDriftBps: thresholdBps },
+      );
+
+      if (diff.materialChange) {
+        invalidated.push({
+          mirror: preview,
+          reason:
+            diff.reason === "members_changed"
+              ? "members_changed"
+              : "weights_changed_materially",
+          currentVersion: liveSnapshot.version,
+          currentDigest: liveSnapshot.compositionDigest,
+          diff,
+        });
+        continue;
+      }
+
+      if (Math.abs(currentMember.weightBps - preview.weightBps) >= thresholdBps) {
+        invalidated.push({
+          mirror: preview,
+          reason: "weights_changed_materially",
+          currentVersion: liveSnapshot.version,
+          currentDigest: liveSnapshot.compositionDigest,
+          diff,
+        });
+        continue;
+      }
+
+      valid.push(preview);
+      continue;
+    }
+
+    if (Math.abs(currentMember.weightBps - preview.weightBps) >= thresholdBps) {
+      invalidated.push({
+        mirror: preview,
+        reason: "weights_changed_materially",
+        currentVersion: liveSnapshot.version,
+        currentDigest: liveSnapshot.compositionDigest,
+      });
+      continue;
+    }
+
+    if (previewDigest !== liveSnapshot.compositionDigest) {
+      invalidated.push({
+        mirror: preview,
+        reason: "composition_digest_mismatch",
+        currentVersion: liveSnapshot.version,
+        currentDigest: liveSnapshot.compositionDigest,
+      });
+      continue;
+    }
+
+    valid.push(preview);
+  }
+
+  return { valid, invalidated };
+}
+
+/**
+ * Filter a list of pending mirror previews down to those still valid under
+ * the current basket definitions.
+ */
+export function invalidateStaleMirrorPreviews(
+  previews: readonly PendingMirror[],
+  definitions: readonly MirrorQueueBasketDefinition[],
+  options: MirrorQueueOptions = {},
+): PendingMirror[] {
+  return validatePendingMirrorPreviews(previews, definitions, options).valid;
 }
