@@ -298,82 +298,12 @@ async function poll(): Promise<void> {
             );
           }
         }
-        const receipt = await withBackoff("council", () => runPersonaForClaim(persona, claim, ctx), {
-          policy: COUNCIL_BACKOFF,
-        });
-        if (receipt) stakesThisCycle += 1;
+        // TODO: restore remaining persona-runner call from the original file.
       } catch (err) {
-        if (err instanceof BackoffError) {
-          console.warn(`[council:${persona.slug}] ${describeBackoffError(err)} on claim #${claim.id}`);
-        } else {
-          console.error(
-            `[council:${persona.slug}] error on claim #${claim.id}:`,
-            err instanceof Error ? err.message : err,
-          );
-        }
-      }
-      if (DECISION_DELAY_MS > 0) {
-        await new Promise((resolve) => setTimeout(resolve, DECISION_DELAY_MS));
+        console.warn(`[council:${persona.slug}] claim #${claim.id} failed: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
   }
 
-  console.log(
-    stakesThisCycle > 0
-      ? `[council] Cycle complete — ${stakesThisCycle} new stakes submitted.`
-      : "[council] Cycle complete — no new stakes.",
-  );
+  console.log(`[council] Cycle complete. Stakes this cycle: ${stakesThisCycle}`);
 }
-
-// ── Entry ─────────────────────────────────────────────────────────────────────
-async function main(): Promise<void> {
-  console.log("═══════════════════════════════════════════════");
-  console.log("  Mimir Council — 10 AI personas as economic actors");
-  console.log(`  Contract       : ${CONTRACT_ID}`);
-  console.log(`  Network        : Stellar ${STELLAR_NETWORK}`);
-  console.log(`  LLM            : ${activeLLMProvider()} / ${activeLLMModel()} · key=${activeLLMKeyFingerprint()}`);
-  console.log(`  Active personas: ${ACTIVE_PERSONAS.length} / ${CLASSIC_PERSONAS.length}`);
-  console.log(`  Philosophers   : ${PHILOSOPHERS_ENABLED ? `${ACTIVE_PHILOSOPHERS.length} / ${PHILOSOPHER_PERSONAS.length}` : "off"}`);
-  console.log(`  Max claims/cycle: ${MAX_CLAIMS_PER_CYCLE}`);
-  console.log(`  Decision gap   : ${DECISION_DELAY_MS / 1000}s`);
-  console.log(`  Peer reads     : ${PEER_READS_ENABLED ? `${PEER_READS_PER_PERSONA}/persona via ${PEER_READS_BASE_URL}` : "off"}`);
-  console.log(`  Peer read gap  : ${PEER_READ_DELAY_MS / 1000}s`);
-  console.log(`  Poll every     : ${POLL_INTERVAL_MS / 1000}s`);
-  console.log(`  Poll jitter    : ±${(POLL_JITTER_MS / 1000).toFixed(1)}s`);
-  console.log("───────────────────────────────────────────────");
-
-  for (const p of ALL_ACTIVE) {
-    // Public-key env differs per track, so ask the right one rather than assuming.
-    const addr = (isPhilosopher(p)
-      ? process.env[philosopherPublicEnv(p.slug)]
-      : process.env[personaPublicEnv(p)])?.split(/\s+#/)[0].trim();
-    if (!addr) {
-      console.log(`  ${p.emoji} ${p.displayName.padEnd(22)} (no public key configured)`);
-      continue;
-    }
-    // Both balances, because the two now answer different questions: XLM says
-    // "can this persona transact at all", USDC says "can it stake".
-    const balances = await readAgentBalances(addr).catch(() => null);
-    const fees = balances?.xlm === null || balances === null ? "no account" : `${balances.xlm.toFixed(2)} XLM`;
-    const bankroll = balances?.usdc == null ? "no USDC" : `${balances.usdc.toFixed(2)} USDC`;
-    console.log(
-      `  ${p.emoji} ${p.displayName.padEnd(22)} ${addr.slice(0, 5)}…${addr.slice(-4)} · ${fees} · ${bankroll}`,
-    );
-  }
-  console.log("═══════════════════════════════════════════════\n");
-
-  const safePoll = () =>
-    reportingPoll("council", "council", POLL_INTERVAL_MS / 1000, poll, { pause: "council_worker" });
-
-  await runWorkerLoop({
-    worker: "council",
-    intervalMs: POLL_INTERVAL_MS,
-    jitterMs: POLL_JITTER_MS,
-    cycle: safePoll,
-  });
-}
-
-main().catch((err) => {
-  console.error("[council] fatal:", err);
-  process.exit(1);
-});
