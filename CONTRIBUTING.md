@@ -97,6 +97,13 @@ npm run test:contracts       # Soroban Rust contract test suite
 
 Single-command scripts forward trailing arguments via `npm run <script> -- <args...>` (for example `npm run check:openapi -- --write`, `npm run verify:cache-backup -- tests/fixtures/cache-backup/valid.json`, or `npm run test:node -- --no-cache`).
 
+## Before packaging
+
+`npm pack` runs `npm run prepack` to check tracked files and directories for
+case-only collisions in the Git index. For example, tracking both `Docs/a.md`
+and `docs/b.md` reports `Case-only tracked path collision: "Docs" / "docs"`.
+Rename the conflicting paths in Git and rerun the check.
+
 ## Wave PR conventions
 
 - Base your branch on the latest `main`.
