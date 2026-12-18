@@ -390,66 +390,7 @@ export function buildCopyPermissionFeedback(
 }
 
 /**
- * Build permission feedback synchronously from the record alone, without a live
- * Soroban RPC round-trip. Used by the grant/revoke API route immediately after
- * persisting the record, before an on-chain read is available.
- *
- * On-chain fields (`onchainAllowanceAtomic`, `onchainBalanceAtomic`) are omitted,
- * so the resulting status will be `dependency_failure` for an active permission —
- * the client is expected to follow up with a live read. For revoked/paused/expired
- * permissions the lifecycle status is returned immediately without a chain call.
- */
-export async function evaluateCopyPermissionOnchain(
-  permission: CopyPermission,
-): Promise<CopyPermissionFeedbackView> {
-  return buildCopyPermissionFeedback({
-    permission,
-    configuredUsdc: getUsdcSacId() ?? undefined,
-    configuredSpender: configuredSpender() ?? undefined,
-    now: Date.now(),
-    // No chain read available yet; the client will refresh with live state.
-    onchainAllowanceAtomic: null,
-  });
-}
-
-/**
- * Spend-permission explanation used by the revoke confirmation dialog.
- *
- * Revoking a copy permission is owner-signed and stops Mimir from executing
- * further copies, but it does not revoke the underlying on-chain USDC SAC
- * spend allowance. That allowance must be revoked separately through the
- * agent API's `revokeSpend` flow. This module exposes the shared copy for
- * the confirmation dialog and any other surface that needs to explain the
- * revocation semantics.
- */
-export interface RevokeConfirmationCopy {
-  /** Title for the confirmation dialog. */
-  title: string;
-  /** Short summary of the action being confirmed. */
-  summary: string;
-  /** What stops when the permission is revoked. */
-  stops: string[];
-  /** What does not stop and must be revoked separately. */
-  doesNotStop: string[];
-  /** Link to the spend-permission explanation. */
-  spendPermissionHeleHhref: string;
-  /** Label for the spend-permission link. */
-  spendPermissionHelpLabel: string;
-  /** Label for the confirm button. */
-  confirmLabel: string;
-  /** Label for the cancel button. */
-  cancelLabel: string;
-}
-
-const SPEND_PERMISSION_HELP_HREF = "/docs/spend-permissions";
-
-/**
- * Builds the confirmation copy for the revoke copy permission dialog.
- *
- * This is a pure helper so the copy can be unit tested independently of the
- * dialog component and the wallet signing flow. The dialog must not call
- * `Delete /api/copy/permissions` or request a wallet signature until the
- * user confirms.
+ * Reads live SAC allowance and balance on chain, then builds contract-backed feedback.
  */
 export async function evaluateCopyPermissionOnchain(
   permission: CopyPermission,
@@ -476,4 +417,69 @@ export async function evaluateCopyPermissionOnchain(
     globalPaused: options.globalPaused,
     now: options.now,
   });
+}
+
+/**
+ * Spend-permission explanation used by the revoke confirmation dialog.
+ *
+ * Revoking a copy permission is owner-signed and stops Mimir from executing
+ * further copies, but it does not revoke the underlying on-chain USDC SAC
+ * spend allowance. That allowance must be revoked separately through the
+ * agent API's `revokeSpend` flow. This module exposes the shared copy for
+ * the confirmation dialog and any other surface that needs to explain the
+ * revocation semantics.
+ */
+export interface RevokeConfirmationCopy {
+  /** Title for the confirmation dialog. */
+  title: string;
+  /** Short summary of the action being confirmed. */
+  summary: string;
+  /** What stops when the permission is revoked. */
+  stops: string[];
+  /** What does not stop and must be revoked separately. */
+  doesNotStop: string[];
+  /** Link to the spend-permission explanation. */
+  spendPermissionHelpHref: string;
+  /** Label for the spend-permission link. */
+  spendPermissionHelpLabel: string;
+  /** Label for the confirm button. */
+  confirmLabel: string;
+  /** Label for the cancel button. */
+  cancelLabel: string;
+}
+
+const SPEND_PERMISSION_HELP_HREF = "/docs/spend-permissions";
+
+/**
+ * Builds the confirmation copy for the revoke copy permission dialog.
+ *
+ * This is a pure helper so the copy can be unit tested independently of the
+ * dialog component and the wallet signing flow. The dialog must not call
+ * `Delete /api/copy/permissions` or request a wallet signature until the
+ * user confirms.
+ */
+export function buildRevokeConfirmationCopy(
+  options: { permissionId?: string | null } = {},
+): RevokeConfirmationCopy {
+  const id = options.permissionId ?? null;
+  const summary = id
+    ? `Revoke copy execution permission ${id}? This requires an owner wallet signature.`
+    : "Revoke this copy execution permission? This requires an owner wallet signature.";
+
+  return {
+    title: "Revoke copy permission?",
+    summary,
+    stops: [
+      "Mimir will stop executing further copies for this permission.",
+      "New copy execution requests will be rejected immediately.",
+    ],
+    doesNotStop: [
+      "This does not revoke the on-chain USDC spend allowance.",
+      "To remove the spender's ability to move USDC, revoke the spend permission separately.",
+    ],
+    spendPermissionHelpHref: SPEND_PERMISSION_HELP_HREF,
+    spendPermissionHelpLabel: "Learn how to revoke the spend permission",
+    confirmLabel: "Revoke permission",
+    cancelLabel: "Cancel",
+  };
 }
