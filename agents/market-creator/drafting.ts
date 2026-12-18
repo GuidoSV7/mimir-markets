@@ -100,6 +100,8 @@ export interface ClaimCandidate {
   deduplicationId?: string;
   /** Digest of the creation intent's terms; distinct from the revision `statementDigest`. */
   intentDigest?: string;
+  /** Snapshot version used by the shared candidate signature helper. */
+  sourceVersion?: string;
   [key: string]: unknown;
 }
 
@@ -1794,45 +1796,62 @@ export function buildDraftingPrompt(context: DraftingContext): string {
   ].filter(Boolean).join("\n\n");
 }
 
+export interface DraftedCandidateResult {
+  index: number;
+  /** Retained even when another required field is missing. */
+  statement: string | null;
+  candidate: ClaimCandidate | null;
+  rejectionReason: "invalid_candidate" | "invalid_deadline" | null;
+}
+
+export interface DraftedCandidateBatch {
+  entries: DraftedCandidateResult[];
+  error: "invalid_draft_response" | null;
+}
+
 /**
- * Parse the LLM response into candidates. Tolerates code fences and
- * surrounding prose. Normalizes each candidate's deadline to a canonical
- * UTC timestamp with `sourceZone` and `deadlineInterpretation` retained as
- * metadata, and drops candidates with ambiguous local-only or invalid deadlines.
- * Returns [] on any parsing failure - the caller treats that as "no candidates this run".
+ * Inspect each draft before filters discard it, for offline batch reports.
+ * Tolerates code fences and surrounding prose. Normalizes each candidate's
+ * deadline to a canonical UTC timestamp with `sourceZone` and
+ * `deadlineInterpretation` retained as metadata; entries with missing fields or
+ * ambiguous local-only / invalid deadlines are reported as `invalid_candidate`.
  */
-export function parseDraftedCandidates(raw: string): ClaimCandidate[] {
-  if (!raw) return [];
+export function parseDraftedCandidateBatch(raw: string): DraftedCandidateBatch {
+  const invalid = (): DraftedCandidateBatch => ({ entries: [], error: "invalid_draft_response" });
+  if (!raw) return invalid();
   const trimmed = raw.trim();
   const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*)```/i);
   const jsonText = fenceMatch ? fenceMatch[1] : trimmed;
 
   const start = jsonText.indexOf("[");
   const end = jsonText.lastIndexOf("]");
-  if (start < 0 || end <= start) return [];
+  if (start < 0 || end <= start) return invalid();
 
   let parsed: unknown;
   try {
     parsed = JSON.parse(jsonText.slice(start, end + 1));
   } catch {
-    return [];
+    return invalid();
   }
-  if (!Array.isArray(parsed)) return [];
+  if (!Array.isArray(parsed)) return invalid();
 
-  const out: ClaimCandidate[] = [];
-  for (const item of parsed) {
-    if (!item || typeof item !== "object") continue;
-    const rec = item as Record<string, unknown>;
+  const entries = parsed.map((item, index): DraftedCandidateResult => {
+    const rec = item && typeof item === "object" ? (item as Record<string, unknown>) : {};
     const question = typeof rec.question === "string" ? rec.question.trim() : "";
     const resolutionUrl = typeof rec.resolutionUrl === "string" ? rec.resolutionUrl.trim() : "";
     const rawDeadline = typeof rec.deadline === "string" ? rec.deadline.trim() : "";
-    if (!question || !resolutionUrl || !rawDeadline) continue;
+    const rejected = (): DraftedCandidateResult =>
+      ({ index, statement: question || null, candidate: null, rejectionReason: "invalid_candidate" });
+    if (!question || !resolutionUrl || !rawDeadline) return rejected();
 
     const zoneField = extractCandidateZoneField(rec);
-    if (!zoneField.ok) continue;
-
-    const interpreted = interpretDeadline(rawDeadline, zoneField.zone);
-    if (!interpreted) continue;
+    const interpreted = zoneField.ok ? interpretDeadline(rawDeadline, zoneField.zone) : null;
+    if (!interpreted) {
+      // Keep the raw draft so batch reports can name the deadline as the reason;
+      // parseDraftedCandidates still drops it.
+      const raw: ClaimCandidate = { question, resolutionUrl, deadline: rawDeadline } as ClaimCandidate;
+      return { index, statement: question, candidate: raw, rejectionReason: "invalid_deadline" };
+    }
 
     const candidate: ClaimCandidate = {
       question,
@@ -1846,12 +1865,26 @@ export function parseDraftedCandidates(raw: string): ClaimCandidate[] {
       counterPosition: typeof rec.counterPosition === "string" ? rec.counterPosition : undefined,
       settlementRule: typeof rec.settlementRule === "string" ? rec.settlementRule : undefined,
       qualityScore: typeof rec.qualityScore === "number" ? rec.qualityScore : undefined,
+      ...(typeof rec.sourceId === "string" ? { sourceId: rec.sourceId } : {}),
+      ...(typeof rec.sourceVersion === "string" ? { sourceVersion: rec.sourceVersion } : {}),
+      ...(typeof rec.captureVersion === "string" ? { captureVersion: rec.captureVersion } : {}),
     } as ClaimCandidate;
     candidate.intentDigest = computeStatementDigest(candidate);
     candidate.deduplicationId = buildDeduplicationIdentity(candidate);
-    out.push(candidate);
-  }
-  return out;
+    return { index, statement: question, candidate, rejectionReason: null };
+  });
+  return { entries, error: null };
+}
+
+/**
+ * Parse the LLM response into candidates.
+ * Compatibility API: malformed responses/entries produce no candidate, so the
+ * caller treats a parsing failure as "no candidates this run".
+ */
+export function parseDraftedCandidates(raw: string): ClaimCandidate[] {
+  return parseDraftedCandidateBatch(raw).entries.flatMap(({ candidate, rejectionReason }) =>
+    candidate && rejectionReason === null ? [candidate] : [],
+  );
 }
 
 /**
