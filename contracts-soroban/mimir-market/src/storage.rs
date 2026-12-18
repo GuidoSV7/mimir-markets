@@ -6,7 +6,8 @@
 use soroban_sdk::{contracttype, Address, Env, Vec};
 
 use crate::types::{
-    Challenger, ChallengerPage, Claim, ClaimHistoryHead, ClaimTransition, Error, FeePolicy, PendingFeePolicy, PendingOracle,
+    Challenger, ChallengerPage, Claim, ClaimHistoryHead, ClaimTransition, Error, FeePolicy,
+    FeeRecipientClass, PendingFeePolicy, PendingOracle,
     RematchStatus, Verdict,
 };
 
@@ -40,6 +41,16 @@ pub enum DataKey {
     TotalResolved,
     FeesAccrued,
     FeesClaimed,
+    /// Cumulative platform fees accrued.
+    PlatformFeesAccrued,
+    /// Cumulative platform fees claimed.
+    PlatformFeesClaimed,
+    /// Cumulative agent owner fees accrued.
+    AgentOwnerFeesAccrued,
+    /// Cumulative agent owner fees claimed.
+    AgentOwnerFeesClaimed,
+    /// Total current withdrawable balance across all accounts.
+    TotalWithdrawable,
     Claim(u64),
     Challengers(u64),
     /// Versioned verdict written at resolution. Absent on claims resolved
@@ -48,6 +59,10 @@ pub enum DataKey {
     Verdict(u64),
     /// Pull-payment fallback for failed payout pushes.
     Withdrawable(Address),
+    /// Accrued platform fees per recipient.
+    AccruedPlatform(Address),
+    /// Accrued agent owner fees per recipient.
+    AccruedAgentOwner(Address),
     /// Accrued, unclaimed fees. Always pulled, never pushed.
     Accrued(Address),
     /// Rematch parent link validation cache: (parent_id, child_id) -> RematchStatus
@@ -209,6 +224,56 @@ pub fn lifetime_fees_claimed(env: &Env) -> i128 {
 pub fn add_lifetime_fees_claimed(env: &Env, delta: i128) {
     let next = lifetime_fees_claimed(env) + delta;
     env.storage().instance().set(&DataKey::FeesClaimed, &next);
+}
+
+pub fn platform_fees_accrued(env: &Env) -> i128 {
+    amount(env, DataKey::PlatformFeesAccrued)
+}
+
+pub fn add_platform_fees_accrued(env: &Env, delta: i128) {
+    let next = platform_fees_accrued(env) + delta;
+    env.storage().instance().set(&DataKey::PlatformFeesAccrued, &next);
+}
+
+pub fn platform_fees_claimed(env: &Env) -> i128 {
+    amount(env, DataKey::PlatformFeesClaimed)
+}
+
+pub fn add_platform_fees_claimed(env: &Env, delta: i128) {
+    let next = platform_fees_claimed(env) + delta;
+    env.storage().instance().set(&DataKey::PlatformFeesClaimed, &next);
+}
+
+pub fn agent_owner_fees_accrued(env: &Env) -> i128 {
+    amount(env, DataKey::AgentOwnerFeesAccrued)
+}
+
+pub fn add_agent_owner_fees_accrued(env: &Env, delta: i128) {
+    let next = agent_owner_fees_accrued(env) + delta;
+    env.storage().instance().set(&DataKey::AgentOwnerFeesAccrued, &next);
+}
+
+pub fn agent_owner_fees_claimed(env: &Env) -> i128 {
+    amount(env, DataKey::AgentOwnerFeesClaimed)
+}
+
+pub fn add_agent_owner_fees_claimed(env: &Env, delta: i128) {
+    let next = agent_owner_fees_claimed(env) + delta;
+    env.storage().instance().set(&DataKey::AgentOwnerFeesClaimed, &next);
+}
+
+pub fn total_withdrawable(env: &Env) -> i128 {
+    amount(env, DataKey::TotalWithdrawable)
+}
+
+pub fn add_total_withdrawable(env: &Env, delta: i128) {
+    let next = total_withdrawable(env) + delta;
+    env.storage().instance().set(&DataKey::TotalWithdrawable, &next);
+}
+
+pub fn sub_total_withdrawable(env: &Env, delta: i128) {
+    let next = (total_withdrawable(env) - delta).max(0);
+    env.storage().instance().set(&DataKey::TotalWithdrawable, &next);
 }
 
 // ── Claims ───────────────────────────────────────────────────────────────────
@@ -477,10 +542,15 @@ pub fn add_withdrawable(env: &Env, who: &Address, delta: i128) {
     let key = DataKey::Withdrawable(who.clone());
     let next = address_i128(env, key.clone()) + delta;
     set_address_i128(env, key, next);
+    add_total_withdrawable(env, delta);
 }
 
 pub fn clear_withdrawable(env: &Env, who: &Address) {
-    set_address_i128(env, DataKey::Withdrawable(who.clone()), 0);
+    let current = withdrawable(env, who);
+    if current > 0 {
+        set_address_i128(env, DataKey::Withdrawable(who.clone()), 0);
+        sub_total_withdrawable(env, current);
+    }
 }
 
 /// Batched read of withdrawable balances keyed by an address list.
@@ -517,6 +587,42 @@ pub fn add_accrued_fees(env: &Env, who: &Address, delta: i128) {
 
 pub fn clear_accrued_fees(env: &Env, who: &Address) {
     set_address_i128(env, DataKey::Accrued(who.clone()), 0);
+}
+
+pub fn accrued_class_fees(env: &Env, who: &Address, class: FeeRecipientClass) -> i128 {
+    match class {
+        FeeRecipientClass::Platform => address_i128(env, DataKey::AccruedPlatform(who.clone())),
+        FeeRecipientClass::AgentOwner => address_i128(env, DataKey::AccruedAgentOwner(who.clone())),
+    }
+}
+
+pub fn add_accrued_class_fees(env: &Env, who: &Address, class: FeeRecipientClass, delta: i128) {
+    match class {
+        FeeRecipientClass::Platform => {
+            let key = DataKey::AccruedPlatform(who.clone());
+            let next = address_i128(env, key.clone()) + delta;
+            set_address_i128(env, key, next);
+        }
+        FeeRecipientClass::AgentOwner => {
+            let key = DataKey::AccruedAgentOwner(who.clone());
+            let next = address_i128(env, key.clone()) + delta;
+            set_address_i128(env, key, next);
+        }
+    }
+}
+
+pub fn clear_accrued_class_fees(env: &Env, who: &Address) -> (i128, i128) {
+    let plat_key = DataKey::AccruedPlatform(who.clone());
+    let owner_key = DataKey::AccruedAgentOwner(who.clone());
+    let plat_amt = address_i128(env, plat_key.clone());
+    let owner_amt = address_i128(env, owner_key.clone());
+    if plat_amt > 0 {
+        set_address_i128(env, plat_key, 0);
+    }
+    if owner_amt > 0 {
+        set_address_i128(env, owner_key, 0);
+    }
+    (plat_amt, owner_amt)
 }
 
 // ── Rematch Parent Link Validation ───────────────────────────────────────────

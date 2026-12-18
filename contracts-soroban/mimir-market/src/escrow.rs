@@ -164,3 +164,12 @@ mod fee_balance_tests {
         assert_eq!(b.outstanding, 6_500_000);
     }
 }
+
+/// User principal held in custody, strictly separate from collectible fee liabilities.
+///
+/// Total USDC balance is partitioned into `user_principal + collectible_fees`.
+/// User principal covers open creator stakes, active challenger stakes, uncollected
+/// payouts, and parked withdrawable funds.
+pub fn user_principal(env: &Env, usdc: &Address, collectible_fees: i128) -> i128 {
+    balance(env, usdc).saturating_sub(collectible_fees).max(0)
+}

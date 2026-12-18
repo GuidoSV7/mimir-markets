@@ -11,7 +11,8 @@ use crate::fees;
 use crate::resolve;
 use crate::storage;
 use crate::types::{
-    Challenger, ChallengerPage, Claim, ClaimFeeView, ClaimHistoryPage, ClaimStatement, CreateParams, Error, FeePolicy,
+    Challenger, ChallengerPage, Claim, ClaimFeeView, ClaimHistoryPage, ClaimStatement, CreateParams, Error, FeeClassLiability,
+    FeeLiabilitySummary, FeePolicy, FeeRecipientClass,
     FeePolicyCompatibility, MarketConfig, PayoutPreview, PayoutQuote, PendingFeePolicy, PendingOracle, PlatformStats,
     ResolutionExpirationPolicy, Verdict,
     WinnerSide, MAX_BATCH_SIZE,
@@ -531,6 +532,40 @@ impl MimirMarket {
 
     pub fn get_accrued_fees(env: Env, who: Address) -> i128 {
         storage::accrued_fees(&env, &who)
+    }
+
+    /// Return accrued, unclaimed fees for an individual address filtered by recipient class.
+    pub fn get_accrued_class_fees(
+        env: Env,
+        who: Address,
+        recipient_class: FeeRecipientClass,
+    ) -> i128 {
+        storage::accrued_class_fees(&env, &who, recipient_class)
+    }
+
+    /// Return aggregate fee liabilities by known recipient class (Platform and AgentOwner)
+    /// alongside total collectible fees, user principal in custody, and total parked withdrawables.
+    /// Bounded O(1) query without iterating markets.
+    pub fn get_fee_liability_summary(env: Env) -> Result<FeeLiabilitySummary, Error> {
+        fees::fee_liability_summary(&env)
+    }
+
+    /// Alias for get_fee_liability_summary matching generic query naming.
+    pub fn get_fee_liabilities(env: Env) -> Result<FeeLiabilitySummary, Error> {
+        fees::fee_liability_summary(&env)
+    }
+
+    /// Return fee liability for a specific known recipient class (Platform or AgentOwner).
+    pub fn get_fee_liability_by_class(
+        env: Env,
+        recipient_class: FeeRecipientClass,
+    ) -> Result<FeeClassLiability, Error> {
+        fees::fee_liability_by_class(&env, recipient_class)
+    }
+
+    /// Current total uncollected withdrawable balances parked across all users.
+    pub fn get_total_withdrawable(env: Env) -> i128 {
+        storage::total_withdrawable(&env)
     }
 
     /// Read-only descriptor of the currently approved oracle resolution and

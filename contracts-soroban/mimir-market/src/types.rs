@@ -247,6 +247,43 @@ pub struct FeeSnapshot {
     pub agent_owner_recipient: Option<Address>,
 }
 
+// ── Fee liability summary ────────────────────────────────────────────────────
+
+/// Known recipient class for fee liabilities.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum FeeRecipientClass {
+    Platform = 1,
+    AgentOwner = 2,
+}
+
+/// Liability status for a specific recipient class.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeeClassLiability {
+    pub recipient_class: FeeRecipientClass,
+    pub accrued: i128,
+    pub claimed: i128,
+    pub collectible: i128,
+}
+
+/// Aggregate summary of fee liabilities across all markets, partitioned by
+/// known recipient class and strictly separated from user principal in custody.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeeLiabilitySummary {
+    pub platform_accrued: i128,
+    pub platform_claimed: i128,
+    pub platform_collectible: i128,
+    pub agent_owner_accrued: i128,
+    pub agent_owner_claimed: i128,
+    pub agent_owner_collectible: i128,
+    pub total_collectible_fees: i128,
+    pub user_principal: i128,
+    pub total_withdrawable: i128,
+}
+
 /// Current schema version returned by `get_fee_policy_compatibility`.
 pub const FEE_POLICY_COMPAT_VERSION: u32 = 1;
 
