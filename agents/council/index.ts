@@ -74,7 +74,7 @@ import {
 } from "./philosophers";
 import { runPersonaForClaim } from "./shared/persona-runner";
 import { pruneEvidenceCache } from "./shared/evidence-cache";
-import { buyPeerReasoning } from "./shared/peer-reasoning";
+import { buyPeerReasoning, substantivePeerReads } from "./shared/peer-reasoning";
 import { toClaimOnChain } from "./shared/types";
 import { parseCouncilConfig } from "./shared/config";
 import { maxAgeForCategory, validateEvidenceIntegrity } from "./shared/evidence-freshness";
@@ -274,7 +274,7 @@ async function poll(): Promise<void> {
     for (const claim of claims) {
       try {
         if (PEER_READS_ENABLED && PEER_READS_PER_PERSONA > 0) {
-          const reads = await buyPeerReasoning({
+          const reads = substantivePeerReads(await buyPeerReasoning({
             buyer: persona,
             activePersonas: ALL_ACTIVE,
             claimId: claim.id,
@@ -282,7 +282,7 @@ async function poll(): Promise<void> {
             readsPerPersona: PEER_READS_PER_PERSONA,
             capUsdc: PEER_READ_CAP_USDC,
             delayMs: PEER_READ_DELAY_MS,
-          });
+          }));
           if (reads.length > 0) {
             const formattedReads = reads.map(
               (read) => `${read.sellerName}: ${read.reasoning}`,
