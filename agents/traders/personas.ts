@@ -14,9 +14,9 @@ export interface TraderPersona {
   agentId: string;
   displayName: string;
   description: string;
-  /** Env var holding this trader's Stellar secret seed (`S…`). */
+  /** Env var holding this trader's Stellar secret seed (`S`…). */
   keyEnv: string;
-  /** Env var holding this trader's `G…` public key. */
+  /** Env var holding this trader's `G`… public key. */
   addressEnv: string;
   /** Steers the model. Kept short: a long prompt buys agreement, not judgement. */
   strategy: string;
