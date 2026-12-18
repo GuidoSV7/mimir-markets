@@ -51,9 +51,14 @@ export const SPORTS_EVIDENCE_MANIFEST_MAX_ITEMS = 20
 /** Maximum length of a retained source reference string. */
 export const SPORTS_EVIDENCE_SOURCE_REF_MAX_LEN = 256
 
+export function sportsGraceSecs(
+  hours: number | string = process.env.SPORTS_SETTLE_GRACE_HOURS ?? SPORTS_SETTLE_GRACE_HOURS_DEFAULT,
+): number {
+  return Math.max(1, Number(hours)) * 3600
+}
+
 /** Grace window in seconds, honoring SPORTS_SETTLE_GRACE_HOURS (default 12h). */
-export const SPORTS_SETTLE_GRACE_SECS =
-  Math.max(1, Number(process.env.SPORTS_SETTLE_GRACE_HOURS ?? SPORTS_SETTLE_GRACE_HOURS_DEFAULT)) * 3600;
+export const SPORTS_SETTLE_GRACE_SECS = sportsGraceSecs();
 
 /**
  * Bounded oracle retry budget per unresolved claim. Evidence acquisition
@@ -414,9 +419,11 @@ export function isSportsEventFinal(
   claim: SportsClaim,
   evidenceText: string,
   now: number,
-  options?: SportsFinalityOptions,
+  options?: SportsFinalityOptions | number,
 ): boolean {
-  return evaluateSportsFinality(claim, evidenceText, now, options).final;
+  // A number is a grace window in seconds (policy comparison passes candidate windows).
+  const resolved = typeof options === "number" ? { graceHours: options / 3600 } : options;
+  return evaluateSportsFinality(claim, evidenceText, now, resolved).final;
 }
 
 // ---------------------------------------------------------------------------
