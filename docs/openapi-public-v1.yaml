@@ -8,6 +8,11 @@
 # Filter arrays (categories, states) are bounded before read-index queries are
 # constructed: at most 10 entries each, and at most 512 total bytes across all
 # entries. Violations return 400 `invalid_request` before any database work.
+# Conditional requests: settled-market read views return an ETag bound to the
+# canonical settlement identity and visibility of the market. Private
+# invite-scoped responses carry `Cache-Control: private` and a `Vary` on the
+# invite credential so they never share a public cache key. Clients may send
+# `If-None-Match`; a matching ETag yields `304 Not Modified` with no body.
 
 openapi: "3.1.0"
 info:
@@ -31,6 +36,8 @@ paths:
       x-mimir-cache-control: "s-maxage=15, stale-while-revalidate=60"
       x-mimir-access-tier: public_read
       x-mimir-rate-limit-route: "/api/vs"
+      x-mimir-conditional-request: "If-None-Match"
+      x-mimir-etag-binding: "settlement-identity+visibility"
       parameters:
         - name: refresh
           in: query
@@ -86,13 +93,29 @@ paths:
             maximum: 100
             default: 50
       responses:
+        "304":
+          description: "Not Modified. The supplied `If-None-Match` matches the current settlement-bound ETag; no body is returned."
+          headers:
+            ETag:
+              description: Strong validator bound to canonical settlement identity and visibility.
+              schema:
+                type: string
         "200":
           description: List public VS claims from the read index with cursor pagination.
+          headers:
+            ETag:
+              description: Strong validator bound to canonical settlement identity and visibility.
+              schema:
+                type: string
+            Vary:
+              description: "Includes the invite credential header for private-scoped responses so they never share a public cache key."
+              schema:
+                type: string
           content:
             "application/json":
               schema:
                 type: object
-                description: "Response payload for `GET /api/vs`."
+                description: "Response payload for `GET /api/vs`. Settled-market views are immutable once settled; their ETag is derived from the canonical settlement identity and visibility, and private invite-scoped responses are served with `Cache-Control: private`."
                 required:
                   - items
                   - count
