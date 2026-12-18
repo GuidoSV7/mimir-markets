@@ -16,18 +16,6 @@
   "features": {
     "gh-cr.devcontainers.features/common-utility": {}
   },
-  "customizations": {
-    "vcscode": {
-      "extensions": [
-        "dbaeumer.vscode-rust-analyzer",
-        "rust-lang.rust-analyzer",
-        "vadim-varliarev.vscode-solidity",
-        "esbten.npm-intellisense",
-        "prettier.prettier-vscode",
-        "db-code.database-client"
-      ]
-    }
-  },
   "postCreateCommand": "npm ci",
   "remoteUser": "vorcode",
   "workspaceFolder": "/workspaces/vorcode",
