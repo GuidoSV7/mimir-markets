@@ -64,6 +64,22 @@ import {
   type StellarSigner,
 } from "./stellar";
 import { USDC_CODE, USDC_ISSUER, usdcAsset } from "./usdc";
+import {
+  isRejection,
+  isTransportUnavailable,
+  toWalletError,
+  WalletError,
+  type WalletErrorCode,
+} from "./wallet-errors";
+
+export {
+  isRejection,
+  isTransportUnavailable,
+  toWalletError,
+  WalletError,
+  type WalletErrorCode,
+};
+
 import { isUncertainSubmissionError } from "./wallet-submission-recovery";
 import { ObsoleteSigningIntentError, isObsoleteSigningIntentError } from "./wallet-signing-intent";
 import {
@@ -363,6 +379,16 @@ export interface EnsureUsdcTrustlineOptions {
   getActiveIntentGeneration?: () => number;
   /** Accessor returning the active wallet address to guard against account switches. */
   getActiveAddress?: () => string | null;
+  /**
+   * Maximum automatic retries for transient wallet transport errors raised
+   * before anything is submitted. User rejections are never retried, and a
+   * submitted transaction is never resubmitted.
+   */
+  maxRetries?: number;
+  /** Delay in milliseconds between retry attempts (default 0). */
+  retryDelayMs?: number;
+  /** Hook called when an automatic retry is attempted. */
+  onRetry?: (attempt: number, error: unknown) => void;
 }
 
 /** Read/submit server override accepted by {@link ensureUsdcTrustline}. */
@@ -411,6 +437,11 @@ export type HorizonTransactionSubmitter = (
  * Diagnostics identify the target asset and safe issuer metadata, keep private
  * connector payloads out of error messages, and redact secret seeds.
  */
+/** A trustline error that keeps the USDC asset/issuer message and carries a wallet error code. */
+function classifiedTrustlineError(cause: unknown, code: WalletErrorCode): WalletError {
+  return new WalletError(formatTrustlineError(cause).message, code, cause instanceof Error ? cause : undefined);
+}
+
 export async function ensureUsdcTrustline(
   signer: StellarSigner,
   options: EnsureUsdcTrustlineOptions = {},
@@ -456,7 +487,10 @@ export async function ensureUsdcTrustline(
         ? getBrowserWalletSigningCoordinator()
         : null;
 
+  const maxRetries = options.maxRetries ?? 0;
+  let attempt = 0;
   const execute = async (): Promise<{ added: boolean; hash?: string }> => {
+   for (;;) {
     let submittedHash: string | undefined;
     try {
       const horizon = options.horizon ?? (options.server?.submitTransaction || options.submitTransaction ? null : createHorizonServer());
@@ -523,8 +557,21 @@ export async function ensureUsdcTrustline(
       if (submittedHash && isUncertainSubmissionError(cause)) {
         throw new UncertainTrustlineSubmissionError(submittedHash, cause);
       }
+      // A user rejection is never retried automatically.
+      if (isRejection(cause)) throw classifiedTrustlineError(cause, "rejected");
+      // Only failures before submission are retried, so nothing is ever resubmitted.
+      if (!submittedHash && attempt < maxRetries) {
+        attempt += 1;
+        options.onRetry?.(attempt, cause);
+        if (options.retryDelayMs && options.retryDelayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, options.retryDelayMs));
+        }
+        continue;
+      }
+      if (isTransportUnavailable(cause)) throw classifiedTrustlineError(cause, "unavailable");
       throw formatTrustlineError(cause);
     }
+   }
   };
 
   if (!coordinator) {

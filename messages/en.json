@@ -1112,6 +1112,7 @@
   "wallet": {
     "noWallet": "No Stellar wallet found. Install Freighter, xBull, Lobstr or Hana.",
     "rejected": "Connection rejected",
+    "transportUnavailable": "Wallet transport unavailable",
     "error": "Connection error",
     "balancesTitle": "Balances and payouts",
     "balancesHint": "The contract never pushes funds it cannot deliver. Anything parked for you waits here until you pull it.",
@@ -1149,7 +1150,8 @@
     "signingOperationSignTransaction": "transaction signature",
     "signingOperationSignAuthEntry": "authorization signature",
     "signingOperationSignMessage": "message signature",
-    "signingOperationEnableTrustline": "USDC trustline setup"
+    "signingOperationEnableTrustline": "USDC trustline setup",
+    "trustlineTransportUnavailable": "Wallet transport unavailable. Check that your wallet extension is active."
   },
   "fees": {
     "loadFailed": "Could not read the fee schedule from the network.",
