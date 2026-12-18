@@ -502,6 +502,14 @@ pub struct PayoutQuote {
     pub claimed: bool,
 }
 
+/// Versioned preview envelope. The legacy PayoutQuote encoding stays unchanged.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VersionedPayoutQuote {
+    pub rounding_policy_version: u32,
+    pub quote: PayoutQuote,
+}
+
 /// A paginated window into a claim's challenger roster.
 ///
 /// `items` holds up to `limit` entries starting at `offset`.  
@@ -791,4 +799,7 @@ pub enum Error {
     /// `get_claim_history` was asked for more than `MAX_HISTORY_PAGE_SIZE`
     /// transitions in one page. Refused before any storage is read.
     HistoryPageTooLarge = 50,
+    /// The required payout rounding policy is unsupported. Use a supported
+    /// preview version before submitting a pull; no funds or state are changed.
+    UnsupportedRoundingPolicyVersion = 51,
 }

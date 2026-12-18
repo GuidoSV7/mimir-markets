@@ -75,3 +75,5 @@ mod test_settlement_verifier;
 mod test_claim_history;
 #[cfg(test)]
 mod test_fee_liabilities;
+#[cfg(test)]
+mod test_rounding_policy;
