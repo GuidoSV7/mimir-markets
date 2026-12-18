@@ -30,6 +30,20 @@ export const AGENT_FUNDED_FEATURE = "byoa_funded_actions" as const;
 /** The rollout flag that gates registration. */
 export const AGENT_REGISTRY_FEATURE = "byoa_registry" as const;
 
+/**
+ * Actions that require an owner-signed envelope and cannot be called with an API
+ * key. The server rejects these from bearer credentials; the SDK refuses to send
+ * them locally so the failure is clear and never reaches the wire.
+ */
+export const AGENT_OWNER_SIGNED_ACTIONS: readonly AgentApiAction[] = [
+  "issueKey", "revokeKey", "rotateKey", "grantSpend",
+];
+
+/** True when an action must be owner-signed. */
+export function isOwnerSignedAction(action: AgentApiAction): boolean {
+  return (AGENT_OWNER_SIGNED_ACTIONS as readonly string[]).includes(action);
+}
+
 export interface SignedAgentRequest<T = unknown> {
   version: typeof AGENT_API_VERSION;
   agentId: string;
@@ -114,7 +128,7 @@ export function agentRequestMessage(request: Omit<SignedAgentRequest, "signature
 export const AGENT_OPERATOR_PROOF_DOMAIN = "Mimir agent operator proof";
 
 export function operatorProofMessage(agentId: string, operatorWallet: string): string {
-  // NOT lowercased. A strdk is case-sensitive base32; folding the case names a
+  // NOT lowercased. A strkey is case-sensitive base32; folding the case names a
   // wallet that does not exist.
   return `${AGENT_OPERATOR_PROOF_DOMAIN}\nagent: ${agentId}\noperator: ${operatorWallet.trim()}`;
 }
