@@ -17,6 +17,8 @@
     "test:node": "node scripts/run-node-tests.mjs",
     "test:node:coverage": "node scripts/run-node-tests.mjs --coverage",
     "check:locales": "node scripts/check-locale-completeness.mjs",
+    "check:locales:strict": "node scripts/check-locale-completeness.mjs --strict",
+    "check:driver-parity": "node scripts/ci/check-driver-parity.mjs",
     "check:lockfile": "git diff --exit-code package-lock.json",
     "sbom:release": "node scripts/generate-release-sbom.mjs",
     "test:contracts": "cargo test --manifest-path contracts-soroban/Cargo.toml --release",
