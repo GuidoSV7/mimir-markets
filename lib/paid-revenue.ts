@@ -46,7 +46,7 @@ export interface PaymentEvent {
    * Included in the durable consumption record so a payment is consumed
    * against exactly one request identity.
    */
-  resourceDigest: string;
+  resourceDigest?: string;
   scheme: string;
   /**
    * CAIP-2, e.g. `stellar:testnet` — the value `X02_NETWORK` resolves to in
@@ -214,7 +214,7 @@ export function recordPayment(e: PaymentEvent): Promise<void> {
   // unique (network, payment_identifier) index makes a retry idempotent.
   return insertPayment({
     resource: enrichedEvent.resource,
-    resource_digest: enrichedEvent.resourceDigest,
+    resource_digest: enrichedEvent.resourceDigest ?? null,
     scheme: enrichedEvent.scheme,
     network: enrichedEvent.network,
     asset_address: enrichedEvent.assetAddress,

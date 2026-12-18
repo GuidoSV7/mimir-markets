@@ -1414,6 +1414,7 @@ export interface PaymentRow {
   facilitator: string | null;
   settled_at: number;
   created_at: number;
+  resource_digest?: string | null;
 }
 
 export interface PaymentsRevenueSummary {
