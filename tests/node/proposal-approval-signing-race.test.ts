@@ -49,6 +49,10 @@ function installFakePool(): void {
     if (!/^(BEGIN|COMMIT|ROLLBACK)$/.test(sql.trim())) {
       recorded.push({ sql, args });
     }
+    // Proposal lookups see a live queued row so the expiry gate (#984) passes.
+    if (/FROM market_proposals WHERE proposal_id/i.test(sql)) {
+      return { rows: [baseProposalRow({ proposal_id: String(args[0]) })], rowCount: 1 };
+    }
     return { rows: [] as Array<Record<string, unknown>>, rowCount: 1 };
   };
 
@@ -322,10 +326,15 @@ test("duplicate review: POST /api/proposals/review returns 409 when proposal alr
   const original = g.__mimirDbPool as { query: (...a: unknown[]) => unknown };
 
   // Temporarily override to return rowCount=0 for the claim operation
+  // The proposal exists and is in review; only the guarded UPDATE matches no row.
+  const claimedRow = baseProposalRow({ review_status: "in_review", reviewer: REVIEWER_1 });
   const zeroPool = {
     query: async (sql: string, args: unknown[] = []) => {
       if (!/^(BEGIN|COMMIT|ROLLBACK)$/.test(sql.trim())) {
         recorded.push({ sql, args });
+      }
+      if (/FROM market_proposals WHERE proposal_id/i.test(sql)) {
+        return { rows: [claimedRow] as Array<Record<string, unknown>>, rowCount: 1 };
       }
       return { rows: [] as Array<Record<string, unknown>>, rowCount: 0 };
     },
@@ -333,6 +342,9 @@ test("duplicate review: POST /api/proposals/review returns 409 when proposal alr
       query: async (sql: string, args: unknown[] = []) => {
         if (!/^(BEGIN|COMMIT|ROLLBACK)$/.test(sql.trim())) {
           recorded.push({ sql, args });
+        }
+        if (/FROM market_proposals WHERE proposal_id/i.test(sql)) {
+          return { rows: [claimedRow] as Array<Record<string, unknown>>, rowCount: 1 };
         }
         return { rows: [] as Array<Record<string, unknown>>, rowCount: 0 };
       },
@@ -388,10 +400,15 @@ test("signing race: POST complete returns 409 when no row was updated (race lose
   const original = g.__mimirDbPool as { query: (...a: unknown[]) => unknown };
 
   // Pool returns rowCount=0 — the first concurrent writer already won
+  // The proposal exists and is in review; only the guarded UPDATE matches no row.
+  const claimedRow = baseProposalRow({ review_status: "in_review", reviewer: REVIEWER_1 });
   const zeroPool = {
     query: async (sql: string, args: unknown[] = []) => {
       if (!/^(BEGIN|COMMIT|ROLLBACK)$/.test(sql.trim())) {
         recorded.push({ sql, args });
+      }
+      if (/FROM market_proposals WHERE proposal_id/i.test(sql)) {
+        return { rows: [claimedRow] as Array<Record<string, unknown>>, rowCount: 1 };
       }
       return { rows: [] as Array<Record<string, unknown>>, rowCount: 0 };
     },
@@ -399,6 +416,9 @@ test("signing race: POST complete returns 409 when no row was updated (race lose
       query: async (sql: string, args: unknown[] = []) => {
         if (!/^(BEGIN|COMMIT|ROLLBACK)$/.test(sql.trim())) {
           recorded.push({ sql, args });
+        }
+        if (/FROM market_proposals WHERE proposal_id/i.test(sql)) {
+          return { rows: [claimedRow] as Array<Record<string, unknown>>, rowCount: 1 };
         }
         return { rows: [] as Array<Record<string, unknown>>, rowCount: 0 };
       },

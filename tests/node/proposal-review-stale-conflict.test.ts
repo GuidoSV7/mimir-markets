@@ -129,7 +129,8 @@ function makeRequest(method: string, body?: unknown, secret = CRON_SECRET): Next
 function createProposalFixture(overrides: Partial<MarketProposalRow> = {}): MarketProposalRow {
   return {
     proposal_id: "prop-100",
-    created_at: 1_700_000_000_000,
+    // Relative to now: the expiry gate (#984) rejects proposals past their review window.
+    created_at: Date.now(),
     question: "Will Stellar exceed 10M accounts by year end?",
     creator_position: "Yes",
     counter_position: "No",
@@ -142,14 +143,14 @@ function createProposalFixture(overrides: Partial<MarketProposalRow> = {}): Mark
     context_pack_hash: null,
     resolution_url: "https://stellar.expert",
     settlement_rule: "Official ledger accounts > 10M",
-    deadline: 1_800_000_000,
+    deadline: Math.floor(Date.now() / 1000) + 30 * 86_400,
     quality_score: 90,
     preflight_verdict: {},
     disposition: "create",
     blocked_by: null,
     claim_id: null,
     review_status: "in_review",
-    queued_at: 1_700_000_000_000,
+    queued_at: Date.now(),
     claimed_at: 1_700_000_001_000,
     reviewed_at: null,
     reviewer: "reviewer-alpha",

@@ -20,6 +20,13 @@ import {
   type ProposalReviewReasonCode,
   type RecordProposalReviewDecisionInput,
 } from "@/lib/proposal-review-history";
+import {
+  enrichProposalWithExpiry,
+  resolveProposalExpiryPolicyRevision,
+  toCanonicalUtc,
+  type EnrichedProposalRow,
+  type ProposalExpiryOptions,
+} from "@/lib/signed-window";
 
 /**
  * ADDRESS INVARIANT — read before touching any statement below.
@@ -1537,6 +1544,17 @@ export interface MarketProposalRow {
 }
 
 /**
+ * Look up a single proposal by its `proposal_id`.
+ * Returns `null` when the proposal is absent so callers can distinguish
+ * an absent proposal from an expired one. Same read as {@link getProposal}.
+ */
+export async function getProposalById(
+  proposalId: string,
+): Promise<Record<string, unknown> | null> {
+  return ((await getProposal(proposalId)) as unknown as Record<string, unknown> | null) ?? null;
+}
+
+/**
  * Record a market-creator proposal.
  *
  * Idempotent on proposal_id: a worker retrying a run must not create a second
@@ -1931,7 +1949,13 @@ export async function listProposalsForReview(opts: {
   status?: ReviewStatus | null;
   limit?: number;
   offset?: number;
-}): Promise<{ proposals: MarketProposalRow[]; limit: number; offset: number }> {
+} & ProposalExpiryOptions): Promise<{
+  proposals: Array<EnrichedProposalRow<MarketProposalRow & Record<string, unknown>>>;
+  limit: number;
+  offset: number;
+  evaluatedAtUtc: string;
+  policyRevision: string;
+}> {
   const pool = await getDb();
 
   const rawLimit = opts.limit;
@@ -1956,10 +1980,20 @@ export async function listProposalsForReview(opts: {
   }
 
   const result = await pool.query(sql, args);
+  const nowMs =
+    typeof opts.now === "number" && Number.isFinite(opts.now) ? Math.trunc(opts.now) : Date.now();
+  const policyRevision = resolveProposalExpiryPolicyRevision(
+    opts.policyRevision ?? process.env.PROPOSAL_EXPIRY_POLICY_REVISION,
+  );
+  const expiryOptions: ProposalExpiryOptions = { now: nowMs, reviewTtlMs: opts.reviewTtlMs, policyRevision };
   return {
-    proposals: (result.rows ?? []) as MarketProposalRow[],
+    proposals: ((result.rows ?? []) as Array<MarketProposalRow & Record<string, unknown>>).map((row) =>
+      enrichProposalWithExpiry(row, expiryOptions),
+    ),
     limit,
     offset,
+    evaluatedAtUtc: toCanonicalUtc(nowMs),
+    policyRevision,
   };
 }
 
