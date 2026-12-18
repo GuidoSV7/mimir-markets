@@ -76,7 +76,6 @@ import {
 import { availableCreatorLiquidityUnits } from "./payout";
 import { decodeHash32Hex } from "./content-hash";
 import { requireRoundingPolicyVersion } from "./rounding-policy";
-import { wrapStellarTransactionError } from "./settlement-retry";
 import { getDemoSecret } from "./demo-signers";
 import type { VSCacheFreshness } from "./vs-freshness";
 

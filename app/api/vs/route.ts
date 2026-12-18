@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 
-import { apiError } from "@/lib/api/errors";
+import { apiError, type ApiErrorResult } from "@/lib/api/errors";
 import { CATEGORIES } from "@/lib/constants";
 import { getVsFeedSnapshot, type VsFeedOptions, type VsSort } from "@/lib/server/vs-index";
 import { VS_CACHE_HEADERS } from "@/lib/server/vs-cache";
@@ -76,15 +76,17 @@ function resolveMaxUpdatedAt(items: Array<Record<string, unknown>>): string | nu
 
 const VALID_STATES = ["open", "active", "resolved", "cancelled"] as const;
 type VsState = (typeof VALID_STATES)[number];
-const VALID_CATEGORY_IDS = new Set(CATEGORIES.map((c) => c.id));
+const VALID_CATEGORY_IDS: ReadonlySet<string> = new Set(CATEGORIES.map((c) => c.id));
 
-interface ParsedVsParams extends VsFeedOptions {
+interface ParsedVsParams extends Omit<VsFeedOptions, "cursor"> {
   forceRefresh: boolean;
+  /** Raw cursor: a legacy positive integer or a filter-bound token (decoded in GET). */
+  cursor?: string;
 }
 
 export function parseVsListParams(searchParams: URLSearchParams): 
   | { kind: "ok"; params: ParsedVsParams }
-  | { kind: "error"; status: number; body: unknown; headers: Record<string, string> } {
+  | { kind: "error"; status: number; body: ApiErrorResult["body"]; headers: Record<string, string> } {
   const refreshValue = searchParams.get("refresh");
   if (refreshValue && refreshValue !== "1") {
     return { kind: "error", ...apiError("invalid_request", "refresh must be 1 when provided", { field: "refresh" }) };
@@ -93,9 +95,11 @@ export function parseVsListParams(searchParams: URLSearchParams):
 
   const cursorValue = searchParams.get("cursor");
   const limitValue = searchParams.get("limit");
-  const cursor = cursorValue ? Number(cursorValue) : undefined;
+  const cursor = cursorValue ? cursorValue.trim() : undefined;
   const limit = limitValue ? Number(limitValue) : undefined;
-  if (cursor !== undefined && (isNaN(cursor) || cursor <= 0)) {
+  // Numeric cursors keep their historical validation; anything else must be a
+  // bound token, verified against the filters in GET.
+  if (cursor !== undefined && /^-?[\d.]+$/.test(cursor) && !(Number.isSafeInteger(Number(cursor)) && Number(cursor) > 0)) {
     return { kind: "error", ...apiError("invalid_request", "cursor must be a positive integer", { field: "cursor" }) };
   }
   if (limit !== undefined && (isNaN(limit) || limit <= 0 || limit > 100)) {
@@ -167,7 +171,7 @@ export async function GET(request: Request) {
 
     const { items, cache, nextCursor } = await getVsFeedSnapshot({
       forceRefresh,
-      cursor,
+      cursor: decoded.cursor,
       limit,
       category,
       states,
@@ -175,7 +179,7 @@ export async function GET(request: Request) {
       sort,
     });
 
-    const maxUpdatedAt = resolveMaxUpdatedAt(items as Array<Record<string, unknown>>);
+    const maxUpdatedAt = resolveMaxUpdatedAt(items as unknown as Array<Record<string, unknown>>);
     const etag = computeVsEtag(maxUpdatedAt, items.length);
     const ifNoneMatch = request.headers.get("if-none-match");
 

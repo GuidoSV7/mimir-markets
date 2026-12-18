@@ -14,7 +14,7 @@ export const maxDuration = 30;
 const ROUTE = "/api/vs/sync";
 
 /** How long a claim stays in cooldown after a refresh. */
-const COOLDSOWN_MS = 15_000;
+const COOLDOWN_MS = 15_000;
 
 const cooldowns = new Map<number, number>();
 
@@ -56,7 +56,7 @@ export async function POST(request: Request) {
   }
 
   try {
-    const auth = authorizeRequest("public_read", {
+    const auth = await authorizeRequest("public_read", {
       route: ROUTE,
       ip: clientIp(request),
     });
@@ -67,7 +67,6 @@ export async function POST(request: Request) {
       });
     }
 
-    const payload = (await request.json()) as RefreshBody;
     const claimId = parsePositiveIntegerParam(
       payload.claimId == null ? undefined : String(payload.claimId)
     );

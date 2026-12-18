@@ -80,6 +80,7 @@ function makeInput(
       usedThisWeekUsdc: 3,
       openExposureUsdc: 3,
       realizedLossAtomic: "0",
+      principalAtRiskAtomic: "0",
     },
     spentThisPeriodAtomic: 3n * UNIT,
     spendPermissionRecord: makeSpendRecord(),
@@ -164,6 +165,7 @@ test("observed consumption exceeding policy limits is flagged at exact 7-decimal
       usedThisWeekUsdc: 30,
       openExposureUsdc: 20,
       realizedLossAtomic: String(15n * UNIT),
+      principalAtRiskAtomic: "0",
     },
   }));
   assert.equal(atBoundary.reconciled, true);
@@ -177,6 +179,7 @@ test("observed consumption exceeding policy limits is flagged at exact 7-decimal
       usedThisWeekUsdc: 30.0000001,
       openExposureUsdc: 20.0000001,
       realizedLossAtomic: String(15n * UNIT + 1n),
+      principalAtRiskAtomic: "0",
     },
   }));
   const codes = new Set(breached.discrepancies.map((d) => d.code));
@@ -202,6 +205,7 @@ test("malformed inputs fail closed without throwing", () => {
       usedThisWeekUsdc: 0,
       openExposureUsdc: 0,
       realizedLossAtomic: "0",
+      principalAtRiskAtomic: "0",
     },
   }));
   assert.equal(nanUsage.discrepancies[0]?.code, "malformed_input");

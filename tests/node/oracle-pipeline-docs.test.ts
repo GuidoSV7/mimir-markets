@@ -97,7 +97,8 @@ test("docs/ORACLE_PIPELINE.md includes a Mermaid sequence diagram matching code 
 
   let lastIndex = -1;
   for (const step of expectedStepsInOrder) {
-    const currentIndex = ORACLE_PIPELINE_DOC.indexOf(step);
+    // Search after the previous step so an earlier unrelated mention (e.g. "oracle_settlement") cannot match.
+    const currentIndex = ORACLE_PIPELINE_DOC.indexOf(step, lastIndex + 1);
     assert.ok(
       currentIndex !== -1,
       `Expected step "${step}" to appear in docs/ORACLE_PIPELINE.md`,

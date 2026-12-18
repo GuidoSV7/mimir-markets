@@ -2,7 +2,9 @@ import { NextResponse } from "next/server";
 
 import { generateClaimDrafts } from "@/lib/server/source-claim-generator";
 import { apiError } from "@/lib/api/errors";
-import { authorizeRequest } from "@/lib/api/rate-limit";
+import { clientIpFrom } from "@/lib/api/origin";
+import { authorizeRequest } from "@/lib/api/policy";
+import { LLM_PUBLIC_RULES } from "@/lib/api/rate-limit";
 
 export const dynamic = "force-dynamic";
 
@@ -17,10 +19,13 @@ export async function POST(request: Request) {
     return NextResponse.json(err.body, { status: err.status, headers: err.headers });
   }
 
-  const auth = authorizeRequest("claim_draft", request);
-  if (!auth.ok) {
-    const err = auth.error;
-    return NextResponse.json(err.body, { status: err.status, headers: err.headers });
+  const gate = await authorizeRequest(
+    "public_read",
+    { route: "/api/claim-draft", ip: clientIpFrom(request.headers) },
+    LLM_PUBLIC_RULES,
+  );
+  if (!gate.allowed && gate.error) {
+    return NextResponse.json(gate.error.body, { status: gate.error.status, headers: gate.error.headers });
   }
 
   try {

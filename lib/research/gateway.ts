@@ -186,7 +186,7 @@ function loadFromDisk(filePath: string): void {
     if (data && typeof data === "object") {
       if (data.usage && typeof data.usage === "object") {
         for (const [k, v] of Object.entries(data.usage)) {
-          const val = v;
+          const val = v as Record<string, unknown>;
           usage.set(k, {
             requests: Number(val.requests) || 0,
             bytes: Number(val.bytes) || 0,
@@ -197,14 +197,14 @@ function loadFromDisk(filePath: string): void {
       }
       if (data.reservations && typeof data.reservations === "object") {
         for (const [k, v] of Object.entries(data.reservations)) {
-          const val = v;
+          const val = v as Record<string, unknown>;
           reservations.set(k, {
             id: String(val.id || k),
             agentId: String(val.agentId),
             requests: Number(val.requests) || 0,
             paidUnits: Number(val.paidUnits) || 0,
             createdAt: Number(val.createdAt) || 0,
-            status: val.status,
+            status: val.status as ReservationStatus,
             url: val.url ? String(val.url) : undefined,
             stateDir: val.stateDir ? String(val.stateDir) : undefined,
           });

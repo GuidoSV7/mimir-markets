@@ -36,7 +36,7 @@ export const AGENT_REGISTRY_FEATURE = "byoa_registry" as const;
  * them locally so the failure is clear and never reaches the wire.
  */
 export const AGENT_OWNER_SIGNED_ACTIONS: readonly AgentApiAction[] = [
-  "issueKey", "revokeKey", "rotateKey", "grantSpend",
+  "register", "revoke", "issueKey", "revokeKey", "rotateKey", "grantSpend", "revokeSpend",
 ];
 
 /** True when an action must be owner-signed. */

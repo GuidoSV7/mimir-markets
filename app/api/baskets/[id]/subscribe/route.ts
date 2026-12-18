@@ -26,7 +26,8 @@ import { subscribeToBasket, unsubscribeFromBasket } from "@/lib/db";
 import { subscriptionMessage } from "@/lib/baskets";
 import { validateSignedWindow } from "@/lib/signed-window";
 import { consumeNonce } from "@/lib/server/nonce-store";
-import { listPendingMirrorSuggestionsForBasket } from "@/lib/server/mirror-queue";
+import { pendingMirrorsFor } from "@/lib/server/mirror-queue";
+import { unitsToUsdc } from "@/lib/usdc";
 
 export const dynamic = "force-dynamic";
 
@@ -106,7 +107,7 @@ export async function POST(req: NextRequest, context: { params: Promise<{ id: st
   if (body.preview) {
     // Read-only: list the pending mirror suggestions this change would affect.
     // No stake, no allowance change, no subscription write.
-    const suggestions = await listPendingMirrorSuggestionsForBasket(id, subscriber);
+    const suggestions = (await pendingMirrorsFor(subscriber)).filter((m) => m.basketId === id);
     return NextResponse.json(
       {
         preview: true,
@@ -114,12 +115,14 @@ export async function POST(req: NextRequest, context: { params: Promise<{ id: st
         basketId: id,
         subscriber,
         perMarketUsdc: body.unsubscribe ? null : perMarketUsdc,
-        compositionId: basket.compositionId ?? null,
+        compositionId: suggestions[0]?.compositionDigest ?? null,
         affectedSuggestions: suggestions.map((s) => ({
-          suggestionId: s.id,
-          marketId: s.marketId,
-          pendingUsdc: s.pendingUsdc,
-          status: s.status,
+          id: `${s.basketId}:${s.claimId}:${s.agentId}`,
+          marketId: String(s.claimId),
+          side: `as ${s.agentName}`,
+          // Display only; the exact integer amount is `proposedAtomic`.
+          proposedUsdc: unitsToUsdc(BigInt(s.mirrorAmountAtomic)),
+          proposedAtomic: s.mirrorAmountAtomic,
         })),
         note: "Preview only. No stake or allowance has changed.",
       },

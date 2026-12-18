@@ -28,7 +28,9 @@ import {
   decodeHeartbeat,
   encodeHeartbeat,
   MONITORED_WORKERS,
+  traderCycleDetail,
   type MonitoredWorker,
+  type TraderCycleSummary,
   type FailureWindow,
   type WorkerBeat,
 } from "./health";
@@ -64,7 +66,8 @@ export async function beat(
     error?: unknown;
     intervalSec?: number;
     nowMs?: number;
-    detail?: Record<string, unknown>;
+    /** Free-form cycle detail (e.g. the trader summary) shown on `/api/health`. */
+    detail?: string;
   } = {},
 ): Promise<void> {
   if (!isDbConfigured()) return;
@@ -313,9 +316,17 @@ export async function runWorkerLoop(opts: RunWorkerLoopOptions): Promise<void> {
  * A cycle summary is a plain object; anything else is not reported as detail.
  * Kept narrow so a worker returning a large payload cannot bloat the row.
  */
-function detailOf(result: unknown): Record<string, unknown> | undefined {
-  if (!result || typeof result !== "object" || Array.isArray(result)) return undefined;
-  return result as Record<string, unknown>;
+/**
+ * Heartbeat detail for a cycle result. Only a trader cycle summary is surfaced:
+ * the detail is shown on the public `/api/health`, so an arbitrary poll result
+ * object must never be echoed there.
+ */
+function detailOf(result: unknown): string | undefined {
+  if (!result || typeof result !== "object") return undefined;
+  const r = result as Partial<Record<keyof TraderCycleSummary, unknown>>;
+  const keys = ["personasRun", "stakes", "skips", "failures", "missingKeySkips"] as const;
+  if (!keys.every((k) => typeof r[k] === "number")) return undefined;
+  return traderCycleDetail(result as TraderCycleSummary);
 }
 
 function describe(error: unknown): string {
@@ -339,6 +350,7 @@ export async function readWorkerBeats(): Promise<WorkerBeat[]> {
         lastError: payload?.error,
         expectedIntervalSec: payload?.intervalSec,
         lastTraceId: payload?.traceId,
+        lastDetail: payload?.detail,
       } satisfies WorkerBeat;
     }),
   );

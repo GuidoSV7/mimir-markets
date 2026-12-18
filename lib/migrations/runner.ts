@@ -13,7 +13,7 @@
  * - Never echo connection strings or secrets in error text.
  *
  * The runner is store-agnostic: it drives any MigrationStore implementation
- * (MemoryMigrationStore for offline rehearsals, PostgresMigrationStore for
+ * (MemoryMigrationStore for offline rehearsals; a reviewed Postgres store, once one lands, for
  * `--live` runs). Concurrency safety is delegated to the store, which must
  * serialize runs (e.g. via a Postgres advisory lock).
  */

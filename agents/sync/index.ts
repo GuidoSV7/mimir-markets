@@ -189,13 +189,6 @@ async function poll(): Promise<void> {
     }
     throw err;
   }
-  if (!rawFees || typeof rawFees !== "object") return;
-  const fees = rawFees as { settlements: number; accruals: number; payouts: number; claims: number; fromLedger: number; toLedger: number; truncated?: boolean };
-  console.log(
-    `[sync]    settlements: ${fees.settlements} market(s), ${fees.accruals} accrual(s), ` +
-      `${fees.payouts} pull payout(s), ${fees.claims} fee claim(s) · ` +
-      `ledgers ${fees.fromLedger}→${fees.toLedger}${fees.truncated ? " (truncated — will resume)" : ""}`,
-  );
 
   // Reputation is a projection over the settlements just reconciled. It is
   // display-only, so a failure here must never redden the sync pass that keeps

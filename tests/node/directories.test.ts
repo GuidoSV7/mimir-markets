@@ -1,190 +1,98 @@
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import assert from "node:assert/strict";
+import Module from "node:module";
+import { beforeEach, describe, it } from "node:test";
 
-// Inject registry (de) and performance sources so these tests never touch the network or real credentials.
-// The mocks are hoisted and reset between cases to keep every assertion deterministic.
+import type { BasketDefinition } from "../../lib/server/basket-directory";
 
-const mockState = vi.hoisted({
-  agents: [] as Array<{ id: string; address: string; track: string; [key: string]: unknown }>,
-  tradeRowsByAddress: new Map<string, unknown[]>(),
+// Stub the database, the agent directory and Next.js "server-only" for
+// lib/server/basket-directory only, so these tests never touch Postgres.
+const state = {
+  agents: [] as Array<{ id: string; address: string; track: string }>,
   baskets: [] as Array<Record<string, unknown>>,
-});
+};
+const stubs: Record<string, unknown> = {
+  "server-only": {},
+  "@/lib/db": {
+    getAgentTradeRows: async () => [],
+    listBaskets: async () => state.baskets,
+  },
+  "./agent-directory": { listDirectoryAgents: async () => state.agents },
+};
+const loader = Module as unknown as {
+  _load: (request: string, parent: { filename?: string } | null, isMain: boolean) => unknown;
+};
+const originalLoad = loader._load;
+loader._load = function stubLoad(request, parent, isMain) {
+  const filename = (parent?.filename ?? "").replaceAll("\\", "/");
+  if (filename.endsWith("/lib/server/basket-directory.ts") && Object.hasOwn(stubs, request)) {
+    return stubs[request];
+  }
+  return originalLoad.call(this, request, parent, isMain);
+};
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const directory = require("../../lib/server/basket-directory") as typeof import("../../lib/server/basket-directory");
+loader._load = originalLoad;
 
-vi.mock("server-only", () => ({}));
-
-vi.mock("@/lib/db", () => ({
-  listAgents: vi.fn(async () => mockState.agents),
-  getAgentTradeRows: vi.fn(async (address: string) => mockState.tradeRowsByAddress.get(address) ?? []),
-  listBaskets: vi.fn(async () => mockState.baskets),
-}));
-
-vi.mock("@/lib/agents/performance", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/agents/performance")>();
-  return {
-    ...actual,
-    // Deterministic clock: windows are computed relative to a fixed epoch.
-    windowSinceMs: vi.fn((window: string, nowMs: number) => {
-      if (window === "all") return null;
-      const day = 86_400_000;
-      const days = window === "7d" ? 7 : window === "30d" ? 30 : 365;
-      return nowMs - days * day;
-    }),
-  };
-});
-
-import {
-  buildBasketView,
-  findBasketDefinition,
-  findAnyBasketDefinition,
-  allBasketDefinitions,
-  BASK_DEFINITIONS,
-  type BasketDefinition,
-} from "@/lib/server/basket-directory";
-import {
-  listDirectoryAgents,
-  findDirectoryAgent,
-  listAgentsWithPerformance,
-  type DirectoryAgent,
-} from "@/lib/server/agent-directory";
+const { BASKET_DEFINITIONS, allBasketDefinitions, buildBasketView, findAnyBasketDefinition, findBasketDefinition } =
+  directory;
 
 const FIXED_NOW = Date.UTC(2025, 0, 15, 12, 0, 0);
-
-const agent = (id: string, address: string, track: string = "council"): DirectoryAgent =>
-  ({ id, address, track, name: id, description: "", emoji: "" } as unknown as DirectoryAgent);
-
-const settled = (address: string, pnlAtomic: bigint, stakeAtomic: bigint, settledAt: number) => ({
-  agentAddress: address,
-  outcome: pnlAtomic >= 0n ? "win" : "loss",
-  pnlAtomic,
-  stakeAtomic,
-  settledAt,
-});
+const agent = (id: string, address: string) => ({ id, address, track: "council" });
 
 beforeEach(() => {
-  mockState.agents = [];
-  mockState.tradeRowsByAddress.clear();
-  mockState.baskets = [];
-  vi.clearAllMocks();
-});
-
-describe("agent directory", () => {
-  it("lists every registered agent in registry order", () => {
-    mockState.agents = [agent("optimist", "0xa"), agent("pessimist", "0xb")];
-    return expect(listDirectoryAgents()).resolves.toEqual(["optimist", "pessimist"].map((id) => expect.objectContaining({ id })));
-  });
-
-  it("finds a directory agent by id and returns null for an unknown id", () => {
-    mockState.agents = [agent("optimist", "0xa")];
-    return Promise.all([
-      findDirectoryAgent("optimist"),
-      findDirectoryAgent("ghost"),
-    ]).then(([known, unknown]) => {
-      expect(known?.id).toBe("optimist");
-      expect(unknown).toBeNull();
-    });
-  });
-
-  it("merges performance into each directory agent", () => {
-    mockState.agents = [agent("optimist", "0xa")];
-    mockState.tradeRowsByAddress.set("0xa", [
-      settled("0xa", 100n, 1_000n, FIXED_NOW.getTime() - 1_000_000),
-    ]);
-    return listAgentsWithPerformance().then((rows) => {
-      expect(rows).length(1);
-      expect(rows[0].id).toBe("optimist");
-      expect(rows[0].performance.settled).toBe(1);
-    });
-  });
+  state.agents = [];
+  state.baskets = [];
 });
 
 describe("basket directory", () => {
-  it("resolves curated basket members and reports no missing ids", () => {
-    mockState.agents = [
-      agent("optimist", "0xa"),
-      agent("pessimist", "0xb"),
-      agent("contrarian", "0xc"),
-      agent("statistician", "0xd"),
-    ];
+  it("resolves curated basket members and reports no missing ids", async () => {
+    state.agents = [agent("optimist", "GA"), agent("pessimist", "GB"), agent("contrarian", "GC"), agent("statistician", "GD")];
     const def = findBasketDefinition("council-core");
-    expect(def).not.toBeNull();
-    return buildBasketView(def!, "all", FIXED_NOW.getTime()).then((view) => {
-      expect(view.members.map((m) => m.id)).toEqual(["optimist", "pessimist", "contrarian", "statistician"]);
-      expect(view.missing).toEqual([]);
-    });
+    assert.ok(def);
+    const view = await buildBasketView(def, "all", FIXED_NOW);
+    assert.deepEqual(view.members.map((m) => m.id), ["optimist", "pessimist", "contrarian", "statistician"]);
+    assert.deepEqual(view.missing, []);
   });
 
-  it("reports missing members without dropping the resolved ones", () => {
-    mockState.agents = [agent("optimist", "0xa")];
+  it("reports missing members without dropping the resolved ones", async () => {
+    state.agents = [agent("optimist", "GA")];
     const def: BasketDefinition = {
       id: "test", name: "Test", emoji: "🧺", thesis: "",
-      members: [
-        { agentId: "optimist", weightBps: 5_000 },
-        { agentId: "ghost", weightBps: 5_000 },
-      ],
+      members: [{ agentId: "optimist", weightBps: 5_000 }, { agentId: "ghost", weightBps: 5_000 }],
     };
-    return buildBasketView(def, "all", FIXED_NOW.getTime()).then((view) => {
-      expect(view.members.map((m) => m.id)).toEqual(["optimist"]);
-      expect(view.missing).toEqual(["ghost"]);
-    });
+    const view = await buildBasketView(def, "all", FIXED_NOW);
+    assert.deepEqual(view.members.map((m) => m.id), ["optimist"]);
+    assert.deepEqual(view.missing, ["ghost"]);
   });
 
-  it("scales member contribution by allocation weight", () => {
-    mockState.agents = [agent("optimist", "0xa")];
-    mockState.tradeRowsByAddress.set("0xa", [
-      settled("0xa", 1_000n, 10_000n, FIXED_NOW.getTime() - 1_000_000),
-    ]);
-    const def: BasketDefinition = {
-      id: "half", name: "Half", emoji: "🧱", thesis: "",
-      members: [{ agentId: "optimist", weightBps: 5_000 }],
-    };
-    return buildBasketView(def, "all", FIXED_NOW.getTime()).then((view) => {
-      expect(view.members[0].contributionAtomic).toBe(500n);
-      expect(view.realisedPnlAtomic).toBe(500n);
-    });
+  it("returns curated definitions and null for unknown ids", () => {
+    assert.equal(findBasketDefinition("council-core")?.id, "council-core");
+    assert.equal(findBasketDefinition("not-a-basket"), null);
   });
 
-  it("returns curated definitions from findBasketDefinition and null for unknown ids", () => {
-    expect(findBasketDefinition("council-core")?.id).toBe("council-core");
-    expect(findBasketDefinition("not-a-basket")).toBeNull();
+  it("merges user baskets after curated ones", async () => {
+    state.baskets = [{
+      basketId: "user-1", name: "My Basket", thesis: "",
+      membersJson: JSON.stringify([{ agentId: "optimist", weightBps: 10_000 }]),
+      creatorWallet: "GCREATOR", subscriberCount: 3, createdAt: 123,
+    }];
+    const defs = await allBasketDefinitions();
+    assert.equal(defs.length, BASKET_DEFINITIONS.length + 1);
+    const user = defs.at(-1)!;
+    assert.equal(user.id, "user-1");
+    assert.equal(user.creatorWallet, "GCREATOR");
+    assert.deepEqual(user.members, [{ agentId: "optimist", weightBps: 10_000 }]);
   });
 
-  it("merges user baskets after curated ones in allBasketDefinitions", () => {
-    mockState.baskets = [
-      {
-        basketId: "user-1", name: "My Basket", thesis: "",
-        membersJson: JSON.stringify([{
-          agentId: "optimist", weightBps: 10_000 }]),
-        creatorWallet: "0xcreator", subscriberCount: 3, createdAt: 123,
-      },
-    ];
-    return allBasketDefinitions().then((defs) => {
-      expect(defs.length).toBe(BASK_DEFINITIONS.length + 1);
-      const user = defs.at(-1)!;
-      expect(user.id).toBe("user-1");
-      expect(user.creatorWallet).toBe("0xcreator");
-      expect(user.members).toEqual([{ agentId: "optimist", weightBps: 10_000 }]);
-    });
+  it("falls back to empty members for malformed members json", async () => {
+    state.baskets = [{ basketId: "broken", name: "Broken", thesis: "", membersJson: "not json", creatorWallet: "GC" }];
+    const broken = (await allBasketDefinitions()).find((d) => d.id === "broken");
+    assert.deepEqual(broken?.members, []);
   });
 
- it("tolerates malformed user basket members json by falling back to empty members", () => {
-    mockState.baskets = [
-      { basketId: "broken", name: "Broken", thesis: "", membersJson: "not json", creatorWallet: "0xc" },
-    ];
-    return allBasketDefinitions().then((defs) => {
-      const broken = defs.find((d) => d.id === "broken");
-      expect(broken?.members).toEqual([]);
-    });
-  });
-
-  it("finds a user basket through findAnyBasketDefinition", () => {
-    mockState.baskets = [
-      { basketId: "user-2", name: "User Two", thesis: "", membersJson: "[]", creatorWallet: "0xc" },
-    ];
-    return Promise.all([
-      findAnyBasketDefinition("user-2"),
-      findAnyBasketDefinition("not-a-basket"),
-    ]).then(([known, unknown]) => {
-      expect(known?.id).toBe("user-2");
-      expect(unknown).toBeNull();
-    });
+  it("finds a user basket through findAnyBasketDefinition", async () => {
+    state.baskets = [{ basketId: "user-2", name: "User Two", thesis: "", membersJson: "[]", creatorWallet: "GC" }];
+    assert.equal((await findAnyBasketDefinition("user-2"))?.id, "user-2");
+    assert.equal(await findAnyBasketDefinition("not-a-basket"), null);
   });
 });

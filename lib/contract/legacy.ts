@@ -1,8 +1,14 @@
 /**
- * Legacy contract helpers.
+ * Legacy contract helpers kept for the dashboard import path.
  *
- * Houses deprecated soft-deleted snapshot accessors that are kept only for backwards
- * compatibility. New code should use the read helpers in `lib/contract/reads.ts`.
+ * The read helpers live in `lib/contract.ts`; this module only re-exports them.
  */
 
-export { getAllVSSnapshot } from "./reads";
+export {
+  didUserLoseVS,
+  didUserWinVS,
+  getAllVSSnapshot,
+  getUserVSSnapshot,
+  getVSUserWinAmount,
+  type VSData,
+} from "../contract";

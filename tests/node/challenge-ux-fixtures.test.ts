@@ -52,10 +52,11 @@ function renderTicketHtml(props: {
   settlementPreview?: string;
 }): string {
   return renderToStaticMarkup(
-    React.createElement(
-      NextIntlClientProvider,
-      { locale: "en", timeZone: "UTC", messages: EN_MESSAGES },
-      React.createElement(CreateChallengeTicket, {
+    React.createElement(NextIntlClientProvider, {
+      locale: "en",
+      timeZone: "UTC",
+      messages: EN_MESSAGES,
+      children: React.createElement(CreateChallengeTicket, {
         draftId: "draft-ux-1",
         marketTypeLabel: "Binary",
         oddsModeLabel: "Pool",
@@ -67,7 +68,7 @@ function renderTicketHtml(props: {
         walletAddress: props.walletAddress,
         accountChanged: props.accountChanged,
       }),
-    ),
+    }),
   );
 }
 

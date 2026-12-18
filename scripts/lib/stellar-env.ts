@@ -49,7 +49,47 @@ export function resolveNetworkConfig(
   return network?.trim().toLowerCase() === "local" ? LOCAL_CONFIG : TESTNET_CONFIG;
 }
 
-const ACTIVE_CONFIG = resolveNetworkConfig();
+export const STELLAR_NETWORKS: Readonly<Record<StellarNetwork, StellarNetworkConfig>> = {
+  testnet: TESTNET_CONFIG,
+  local: LOCAL_CONFIG,
+};
+
+export interface ResolvedStellarNetwork {
+  name: StellarNetwork;
+  networkPassphrase: string;
+  horizonUrl: string;
+  rpcUrl: string;
+  friendbotUrl: string;
+}
+
+/**
+ * Resolve the network from an env map. On `local` the quickstart endpoints can be
+ * moved with STELLAR_RPC_URL / STELLAR_HORIZON_URL / STELLAR_FRIENDBOT_URL
+ * (docs/LOCAL_NETWORK.md); Testnet always uses the public endpoints.
+ */
+export function resolveStellarNetwork(
+  env: Record<string, string | undefined> = process.env,
+): ResolvedStellarNetwork {
+  const base = resolveNetworkConfig(env.STELLAR_NETWORK);
+  const override = (key: string, fallback: string) =>
+    base.network === "local" ? env[key]?.trim() || fallback : fallback;
+  return {
+    name: base.network,
+    networkPassphrase: base.networkPassphrase,
+    horizonUrl: override("STELLAR_HORIZON_URL", base.horizonUrl),
+    rpcUrl: override("STELLAR_RPC_URL", base.sorobanRpcUrl),
+    friendbotUrl: override("STELLAR_FRIENDBOT_URL", base.friendbotUrl),
+  };
+}
+
+const RESOLVED = resolveStellarNetwork();
+const ACTIVE_CONFIG: StellarNetworkConfig = {
+  network: RESOLVED.name,
+  networkPassphrase: RESOLVED.networkPassphrase,
+  horizonUrl: RESOLVED.horizonUrl,
+  sorobanRpcUrl: RESOLVED.rpcUrl,
+  friendbotUrl: RESOLVED.friendbotUrl,
+};
 
 export const NETWORK = ACTIVE_CONFIG.network;
 export const NETWORK_PASSPHRASE = ACTIVE_CONFIG.networkPassphrase;

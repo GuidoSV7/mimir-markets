@@ -59,7 +59,7 @@ function keysFor(i: number): RateLimitKeys {
   };
 }
 
-function main(): void {
+async function main(): Promise<void> {
   resetRateLimits();
   console.log(`API rate-limit load — ${REQUESTS} requests over ${KEYS} keys, agent limit ${AGENT_LIMIT}/min`);
   console.log("");
@@ -69,7 +69,7 @@ function main(): void {
   let refused = 0;
   const started = performance.now();
   for (let i = 0; i < REQUESTS; i += 1) {
-    if (!consume(keysFor(i), rules, NOW + (i % 60_000)).allowed) refused += 1;
+    if (!(await consume(keysFor(i), rules, NOW + (i % 60_000))).allowed) refused += 1;
   }
   const durationMs = performance.now() - started;
   check("healthy traffic is never refused", refused === 0, `${refused} refused of ${REQUESTS}`);
@@ -92,20 +92,20 @@ function main(): void {
   const agentRules: LimitRule[] = [{ dimension: "agent", limit: AGENT_LIMIT, windowMs: 60_000 }];
   let allowed = 0;
   for (let n = 0; n < AGENT_LIMIT + 500; n += 1) {
-    if (consume({ agentId: "runaway" }, agentRules, NOW).allowed) allowed += 1;
+    if ((await consume({ agentId: "runaway" }, agentRules, NOW)).allowed) allowed += 1;
   }
   check("a runaway agent stops after its exact allowance", allowed === AGENT_LIMIT, `${allowed} of ${AGENT_LIMIT}`);
 
   check(
     "refusals do not postpone the reset",
-    consume({ agentId: "runaway" }, agentRules, NOW + 60_001).allowed,
+    (await consume({ agentId: "runaway" }, agentRules, NOW + 60_001)).allowed,
   );
 
   // Phase 3: unbounded-key pressure stays inside MAX_BUCKETS.
   const pressureRules: LimitRule[] = [{ dimension: "ip", limit: 1, windowMs: 60_000 }];
   let atCap = 0;
   for (let i = 0; i < MAX_BUCKETS + 500; i += 1) {
-    consume({ ip: `p.${i}` }, pressureRules, NOW);
+    await consume({ ip: `p.${i}` }, pressureRules, NOW);
     atCap = Math.max(atCap, bucketCount());
   }
   check(
@@ -123,4 +123,7 @@ function main(): void {
   }
 }
 
-main();
+main().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});

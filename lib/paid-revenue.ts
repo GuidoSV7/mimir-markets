@@ -21,7 +21,6 @@ import {
   type PaymentsRevenueSummary,
 } from "./db";
 import { parseUsdcAtomic, USDC_DECIMALS, USDC_SYMBOL, unitsToUsdc } from "./usdc";
-import type { VerificationTrace } from "./x402/decision-trace";
 import {
   X402_FRESHNESS_POLICY_VERSION,
   type X402FreshnessPolicy,
@@ -64,11 +63,6 @@ export interface PaymentEvent {
   paymentIdentifier: string;
   facilitator: string;
   settledAt: number;
-  /**
-   * Optional privacy-safe verification decision trace. Never persisted to the
-   * durable store; only surfaced on the in-memory view.
-   */
-  verificationTrace?: VerificationTrace;
   /** Applied verification freshness policy or version string */
   policy?: X402FreshnessPolicy | string;
   policyVersion?: string;
@@ -256,8 +250,6 @@ export interface RevenuePaymentView {
   seller: string | null;
   transactionHash: string | null;
   at: number;
-  /** Privacy-safe verification decision, present only for in-memory events. */
-  verification?: VerificationTrace;
   policy?: X402FreshnessPolicy;
   policyVersion?: string;
   observedAt?: number;
@@ -541,7 +533,6 @@ function inMemorySummary(limit: number, offset: number): RevenueSummary {
         seller: e.seller,
         transactionHash: e.transactionHash,
         at: e.settledAt,
-        ...(e.verificationTrace ? { verification: e.verificationTrace } : {}),
         ...(e.policy && typeof e.policy === "object" ? { policy: e.policy } : {}),
         ...(e.policyVersion ? { policyVersion: e.policyVersion } : {}),
         ...(e.observedAt ? { observedAt: e.observedAt } : {}),

@@ -138,7 +138,7 @@ function copySignal(): CopySignal {
 function copyContext(overrides: Partial<CopyExecutionContext> = {}): CopyExecutionContext {
   return {
     now: NOW, globalPaused: false,
-    usage: { usedTodayUsdc: 0, usedThisWeekUsdc: 0, openExposureUsdc: 0, realizedLossAtomic: "0" },
+    usage: { usedTodayUsdc: 0, usedThisWeekUsdc: 0, openExposureUsdc: 0, realizedLossAtomic: "0", principalAtRiskAtomic: "0" },
     existingClaimIds: new Set(), ancestryAgentIds: ["agent-a"], configuredUsdc: USDC,
     configuredSpender: MIMIR, onchainAllowanceAtomic: 10n * UNIT,
     simulation: { ok: true, blockNumber: 100n }, ...overrides,

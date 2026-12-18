@@ -80,7 +80,8 @@ import {
   BPS_DIVISOR,
   challengeClaim,
   getClaimCount,
-  readClaimsBatch,
+  batchGetClaims,
+  BATCH_GET_CLAIMS_MAX,
   readClaimRaw,
   resolveClaim,
   type ClaimData,
@@ -136,7 +137,6 @@ import {
 import { normalizeQuorum } from "../../lib/council/quorum";
 // Confidence tiers + fetcher-trust cap: pure and fixture-calibrated (#97).
 import { applyFetcherTrust, tierVerdict } from "../../lib/oracle/confidence-tiers";
-import { evaluateClaim as evaluateClaimPure, type EvaluateClaimDeps } from "./evaluate";
 import { RiskManager } from "../../lib/oracle-risk";
 import {
   evaluateSportsFinality,
@@ -145,12 +145,6 @@ import {
   revisionChanged,
   type ReviewedClaimRevision,
 } from "./sports-finality";
-import { buildBacklogHealthReport, formatBacklogHealthReport, type BacklogClaimSnapshot } from "./backlog-health";
-
-// ── Backlog health report ─────────────────────────────────────────────────────
-// Opt-in operator report (ORACLE_BACKLOG_REPORT=1). Contains only aggregate
-// counts and ages; never raw evidence text, keys, or seeds.
-const BACKLOG_REPORT = process.env.ORACLE_BACKLOG_REPORT === "1";
 
 // ── Config ────────────────────────────────────────────────────────────────────
 const POLL_INTERVAL_MS      = Number(process.env.ORACLE_POLL_INTERVAL_MS ?? "60000");
@@ -290,7 +284,7 @@ export function canonicalVerdictDigest(
     payload.confidence,
     payload.evidence_hash,
   ]);
-  return evidenceCommitmentHash(canonical);
+  return createHash("sha256").update(canonical, "utf8").digest("hex");
 }
 
 export interface IntentStore {
@@ -1124,12 +1118,12 @@ async function poll(): Promise<void> {
   // Batched reads: one RPC round-trip per BATCH_SIZE claims instead of one per
   // claim. Classification is pure (see classifyClaimsForOracle) so the results
   // are identical to the previous per-id loop for the same chain state.
-  const BATCH_SIZE = 50;
+  const BATCH_SIZE = BATCH_GET_CLAIMS_MAX;
   const claims: ClaimOnChain[] = [];
   for (let start = 1; start <= total; start += BATCH_SIZE) {
     const ids: number[] = [];
     for (let id = start; id < start + BATCH_SIZE && id <= total; id++) ids.push(id);
-    const batch = await readClaimsBatch(ids);
+    const batch = await batchGetClaims(ids);
     for (const claim of batch) {
       if (claim) claims.push(claim);
     }

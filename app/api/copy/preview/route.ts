@@ -153,6 +153,8 @@ export async function POST(req: Request): Promise<Response> {
     return Response.json(
       {
         allowed: false,
+        // `reason` matches the dry-run response shape; `reasonCode` is kept for #1054 callers.
+        reason: lifecycle.reasonCode,
         reasonCode: lifecycle.reasonCode,
         retryable: lifecycle.retryable,
         effectiveAt: lifecycle.effectiveAt,

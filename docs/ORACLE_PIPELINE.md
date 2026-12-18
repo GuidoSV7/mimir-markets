@@ -172,6 +172,7 @@ The worker loop in `agents/oracle/index.ts:830` polls every `ORACLE_POLL_INTERVA
 - **Pre-Settlement Pause Check:** If `isPaused("oracle_settlement")` (`MIMIR_PAUSE_ORACLE_SETTLEMENT=1` or `MIMIR_PAUSE_ALL=1`), the loop clears the `expiredActive` queue immediately. No LLM queries, evidence purchases, or transactions occur.
 - **Deadline Sorting:** `expiredActive` claims are sorted in ascending order of deadline (`a.deadline - b.deadline`) so older expired claims settle first.
 - **Inter-Settlement Delay:** After resolving a claim, the loop waits `ORACLE_SETTLEMENT_DELAY_MS` (default `900000` ms / 15 minutes) before proceeding to the next claim to avoid transaction congestion.
+- **Per-Claim Retry Budget:** Evidence acquisition and evaluation for one claim are retried at most `ORACLE_CLAIM_MAX_ATTEMPTS` times across polls (default `3`), spaced by `ORACLE_CLAIM_RETRY_BACKOFF_MS` (default `0`). Once exhausted the claim is parked so it cannot monopolize a cycle. Settlement transaction reconciliation has its own budget.
 - **Per-Claim Retry Budget:** Before processing each claim, the loop consults the per-claim retry budget (`agents/oracle/retry-budget.ts`). A claim whose evidence-acquisition budget is exhausted is skipped for the remainder of the cycle so a single failing claim cannot monopolize the worker. The budget is reset when the claim is observed resolved, cancelled, or when the worker restarts.
 
 ### 2. Pre-Settlement Lifecycle Guards

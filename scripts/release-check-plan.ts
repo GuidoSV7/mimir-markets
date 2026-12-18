@@ -8,7 +8,17 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
-const TASKS = {
+interface Task {
+  deps: string[];
+  check: () => boolean;
+}
+
+interface CheckResult {
+  status: "READY" | "BLOCKER" | "UNKNOWN";
+  message: string;
+}
+
+const TASKS: Record<string, Task> = {
   "agents:create-wallets": {
     deps: [],
     check: () => true, // No credentials needed
@@ -35,7 +45,7 @@ const TASKS = {
   },
 };
 
-function check(taskName) {
+function check(taskName: string): CheckResult {
   const task = TASKS[taskName];
   if (!task) return { status: "UNKNOWN", message: "Unknown task" };
 
@@ -55,7 +65,7 @@ function check(taskName) {
   return { status: "READY", message: "OK" };
 }
 
-function main() {
+function main(): void {
   console.log("Release Check Plan:");
   for (const [name, task] of Object.entries(TASKS)) {
     const result = check(name);

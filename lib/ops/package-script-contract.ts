@@ -148,11 +148,6 @@ export const REVIEWED_PACKAGE_SCRIPTS: Readonly<Record<string, ReviewedScriptSpe
     category: "test",
     supportsArgForwarding: true,
   },
-  "oracle:scenarios": {
-    command: "tsx scripts/oracle-outage-scenarios.ts",
-    category: "ops",
-    supportsArgForwarding: false,
-  },
   prepack: {
     command: "node scripts/check-tracked-path-case.mjs",
     category: "release",

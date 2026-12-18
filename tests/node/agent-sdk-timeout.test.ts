@@ -37,7 +37,7 @@ test("request times out when the transport stalls", async () => {
     fetch: async (_url, init) => {
       await new Promise<void>((_, reject) => {
         init?.signal?.addEventListener("abort", () => {
-          reject(init.signal.reason ?? Object.assign(new Error("aborted by timeout"), { name: "AbortError" }));
+          reject(init!.signal!.reason ?? Object.assign(new Error("aborted by timeout"), { name: "AbortError" }));
         }, { once: true });
       });
       throw new Error("should not resolve");
@@ -60,7 +60,7 @@ test("caller-supplied abort signal cancels the request", async () => {
     fetch: async (_url, init) => {
       await new Promise<void>((_, reject) => {
         init?.signal?.addEventListener("abort", () => {
-          reject(init.signal.reason ?? Object.assign(new Error("caller aborted"), { name: "AbortError" }));
+          reject(init!.signal!.reason ?? Object.assign(new Error("caller aborted"), { name: "AbortError" }));
         }, { once: true });
       });
       throw new Error("should not resolve");

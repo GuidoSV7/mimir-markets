@@ -139,6 +139,8 @@ export interface OperationalStatusReport {
   configuration: ConfigurationStatus;
   failureModes: string[];
   rollbackGuidance: Record<string, string>;
+  /** Read-index lag against its cursors; null fields mean the lag is unknown. */
+  indexLag?: { claims: number | null; ledgers: number | null; checkedAt: string };
 }
 
 export const FAILURE_MODES = [
@@ -444,6 +446,7 @@ export function evaluateOperationalStatusReport(
           sourceFailureRatio: 0,
           workerAgesSec: {},
           workerTraceIds: {},
+          workerDetails: {},
           agentBalancesUsdc: {},
         },
       };

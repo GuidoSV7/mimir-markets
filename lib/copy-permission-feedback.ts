@@ -403,12 +403,12 @@ export function buildCopyPermissionFeedback(
     status = "invalid";
     reasonCode = "allowance_insufficient";
     detail = onchainAllowance === 0n
-      ? "On-chain allowance is zero."
-      : "On-chain allowance is below the per-position bound.";
+      ? "On-chain USDC allowance is zero. Approve spender on the USDC contract before execution can proceed."
+      : `On-chain allowance (${onchainAllowance} atomic) is less than the per-position stake cap (${maxPerPositionAtomic} atomic).`;
   } else if (!hasSufficientBalance) {
     status = "invalid";
     reasonCode = "balance_insufficient";
-    detail = "On-chain USDC balance is below the per-position bound.";
+    detail = "Account USDC balance is below the per-position stake cap.";
   }
 
   return emptyFeedback(status, reasonCode, detail, {

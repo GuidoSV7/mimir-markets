@@ -448,6 +448,8 @@ test("TraderDecisionJournal: coordinates with SequenceReservation lifecycle", ()
   const mockReservation: SequenceReservation = {
     address: TRADER_WALLET,
     sequence: BigInt(123456789),
+    network: "testnet",
+    networkKey: "testnet",
     get state() {
       return state;
     },

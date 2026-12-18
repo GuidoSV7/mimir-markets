@@ -2600,10 +2600,12 @@ export interface ReasoningFeedFilters {
   agentId?: string;
   stage?: string;
   limit?: number;
+  /** Keyset cursor: return only events strictly older than this (createdAt, eventId). */
+  before?: { createdAt: number; eventId: string };
 }
 
 /**
- * Chronological feed for one claim. Withheld and tombstoned events are excluded
+ * Feed for one claim, newest first (created_at DESC, event_id DESC). Withheld and tombstoned events are excluded
  * from the public read; they stay in the table as the audit trail.
  */
 export async function getReasoningFeed(filters: ReasoningFeedFilters): Promise<ReasoningEventRow[]> {
@@ -2622,12 +2624,16 @@ export async function getReasoningFeed(filters: ReasoningFeedFilters): Promise<R
     clauses.push("stage = ?");
     args.push(filters.stage);
   }
+  if (filters.before) {
+    clauses.push("(created_at < ? OR (created_at = ? AND event_id < ?))");
+    args.push(filters.before.createdAt, filters.before.createdAt, filters.before.eventId);
+  }
   const limit = typeof filters.limit === "number" && filters.limit > 0 ? Math.floor(filters.limit) : 200;
   args.push(limit);
   const result = await execute(pool, {
     sql: `SELECT * FROM agent_reasoning_events
       WHERE ${clauses.join(" AND ")}
-      ORDER BY created_at ASC, event_id ASC
+      ORDER BY created_at DESC, event_id DESC
       LIMIT ?`,
     args,
   });
@@ -3043,9 +3049,27 @@ export async function pruneExpiredRateLimits(now: number): Promise<number> {
  * back to the in-memory store on any error thrown here.
  */
 export function createPostgresRateLimitStore(): RateLimitStore {
+  // Fixed windows aligned to the window size, so every instance computes the
+  // same window_start for a given request time and shares one row.
+  const windowOf = (key: string, windowMs: number, now: number) => {
+    const windowStart = Math.floor(now / windowMs) * windowMs;
+    return { dimension: key.slice(0, key.indexOf(":")), key, windowStart, expiresAt: windowStart + windowMs };
+  };
   return {
-    async consume(dimension, key, windowStart, expiresAt) {
-      return consumeRateLimit({ dimension, key, windowStart, expiresAt });
+    async peek(key, windowMs, now) {
+      const w = windowOf(key, windowMs, now);
+      const pool = await getDb();
+      const result = await execute(pool, {
+        sql: "SELECT count FROM rate_limit_buckets WHERE dimension = ? AND bucket_key = ? AND window_start = ?",
+        args: [w.dimension, w.key, w.windowStart],
+      });
+      const row = result.rows[0] as Record<string, unknown> | undefined;
+      return row ? { count: getNumber(row.count), windowStartedAt: w.windowStart } : null;
+    },
+    async increment(key, windowMs, now) {
+      const w = windowOf(key, windowMs, now);
+      const count = await consumeRateLimit(w);
+      return { count, windowStartedAt: w.windowStart };
     },
     async prune(now) {
       return pruneExpiredRateLimits(now);

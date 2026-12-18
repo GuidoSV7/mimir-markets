@@ -1,4 +1,4 @@
-/*
+/**
  * Public operational status surface.
  *
  * Exposes comprehensive, privacy-safe operational telemetry, deployment status,
@@ -14,15 +14,12 @@
 import { NextResponse } from "next/server";
 import type { ObservationFreshness } from "@/lib/api/schema";
 
-import {
-  getClaimCount,
-  getSettlementBacklog,
-  getSyncMeta,
-  isDbConfigured,
-} from "@/lib/db";
+import { getSettlementBacklog, getSyncMeta, isDbConfigured } from "@/lib/db";
+import { getClaimCount } from "@/lib/contract";
 import {
   evaluateOperationalStatusReport,
   operationalHttpStatus,
+  type OperationalStatusReport,
 } from "@/lib/ops/operational-status";
 import { readFailureWindow, readWorkerBeats } from "@/lib/ops/heartbeat";
 import type { HealthSnapshot } from "@/lib/ops/health";
@@ -31,11 +28,7 @@ export const dynamic = "force-dynamic";
 
 const EMPTY_WINDOW = { attempts: 0, failures: 0 } as const;
 
-export interface IndexLag {
-  claims: number | null;
-  ledgers: number | null;
-  checkedAt: string;
-}
+export type IndexLag = NonNullable<OperationalStatusReport["indexLag"]>;
 
 /**
  * Observation freshness metadata shared across market feed, detail and
@@ -64,22 +57,21 @@ export function buildObservationFreshness(
 async function computeIndexLag(nowMs: number): Promise<IndexLag> {
   const checkedAt = new Date(nowMs).toISOString();
 
-  const [claimCount, claimCursorRaw, ledgerCursorRaw, settlementCursorRaw] =
-    await Promise.all([
-      getClaimCount().catch(() => null),
-      getSyncMeta("claim_cursor").catch(() => null),
-      getSyncMeta("ledger_cursor").catch(() => null),
-      getSyncMeta("settlement_cursor").catch(() => null),
-    ]);
+  const [claimCursorRaw, ledgerCursorRaw, settlementCursorRaw] = await Promise.all([
+    getSyncMeta("claim_cursor").catch(() => null),
+    getSyncMeta("ledger_cursor").catch(() => null),
+    getSyncMeta("settlement_cursor").catch(() => null),
+  ]);
 
-  const claimMaxId = Number(claimCursorRaw ?? "0");
-  const ledgerMaxId = Number(ledgerCursorRaw ?? "0");
-  const settlementCursor = Number(settlementCursorRaw ?? "0");
+  // A cursor that has never been written means the lag is unknown, not zero.
+  // The chain claim count is authoritative; it is read only when there is an
+  // index cursor to compare it against.
+  const claimMaxId = claimCursorRaw === null ? NaN : Number(claimCursorRaw);
+  const claimCount = Number.isFinite(claimMaxId) ? await getClaimCount().catch(() => null) : null;
+  const ledgerMaxId = ledgerCursorRaw === null ? NaN : Number(ledgerCursorRaw);
+  const settlementCursor = settlementCursorRaw === null ? NaN : Number(settlementCursorRaw);
 
-  const claims =
-    claimCount !== null && Number.isFinite(claimMaxId)
-      ? Math.max(0, claimCount - claimMaxId)
-      : null;
+  const claims = claimCount !== null ? Math.max(0, claimCount - claimMaxId) : null;
 
   const ledgers =
     Number.isFinite(ledgerMaxId) && Number.isFinite(settlementCursor)

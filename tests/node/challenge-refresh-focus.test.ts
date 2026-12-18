@@ -41,7 +41,7 @@ function makeRecovery(
     txHash: "txhash_abc123",
     address: "GB5DLP3MNPUXXJ6P67XGD3OV3ZVIMZN3NZDLVDIYQN6JSC2M7QMMBL4E",
     stakeAmount: 10,
-    submittedAt: 1_700_000_000_000,
+    submittedAtMs: 1_700_000_000_000,
     status: "unknown",
     statusChecks: 0,
     ...overrides,

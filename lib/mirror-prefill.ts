@@ -1,4 +1,4 @@
-/*
+/**
  * Parse and validate the query params that pre-fill a
  * challenge ticket from the pending-mirror list.
  *

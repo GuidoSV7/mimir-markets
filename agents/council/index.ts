@@ -40,7 +40,7 @@
 applyWorkerGeminiKey("COUNCIL_GEMINI_API_KEY");
 
 import { requireAnyLLMKey, applyWorkerGeminiKey } from "../../lib/agent-bootstrap";
-import { getClaimCount, readClaimRaw, readClaimsBatch } from "../../lib/contract";
+import { BATCH_GET_CLAIMS_MAX, batchGetClaims, getClaimCount, readClaimRaw } from "../../lib/contract";
 import { readAgentBalances } from "../../lib/agent-wallets";
 import { STELLAR_NETWORK, requireMarketContractId } from "../../lib/stellar";
 import { unitsToUsdc } from "../../lib/usdc";
@@ -83,7 +83,7 @@ import {
 } from "./shared/peer-reasoning";
 import { toClaimOnChain } from "./shared/types";
 import { parseCouncilConfig } from "./shared/config";
-import { maxAgeForCategory, validateEvidenceIntegrity } from "./shared/evidence-freshness";
+import { maxAgeForCategory } from "./shared/evidence-freshness";
 import type {
   ClaimOnChain,
   PersonaRunnerContext,
@@ -249,9 +249,10 @@ async function poll(): Promise<void> {
   // Batched read: one RPC simulation per BATCH_SIZE ids instead of one per id,
   // so the per-poll cost drops from `total` to `ceil(total / BATCH_SIZE)`.
   const fetched: ClaimOnChain[] = [];
-  if (total > 0) {
-    const rawClaims = await readClaimsBatch(1, total);
-    for (const raw of rawClaims) {
+  for (let start = 1; start <= total; start += BATCH_GET_CLAIMS_MAX) {
+    const ids: number[] = [];
+    for (let id = start; id < start + BATCH_GET_CLAIMS_MAX && id <= total; id++) ids.push(id);
+    for (const raw of await batchGetClaims(ids)) {
       if (!raw) continue;
       fetched.push(toClaimOnChain(raw));
     }
@@ -309,12 +310,82 @@ async function poll(): Promise<void> {
             );
           }
         }
-        // TODO: restore remaining persona-runner call from the original file.
+        const receipt = await withBackoff("council", () => runPersonaForClaim(persona, claim, ctx), {
+          policy: COUNCIL_BACKOFF,
+        });
+        if (receipt) stakesThisCycle += 1;
       } catch (err) {
-        console.warn(`[council:${persona.slug}] claim #${claim.id} failed: ${err instanceof Error ? err.message : String(err)}`);
+        if (err instanceof BackoffError) {
+          console.warn(`[council:${persona.slug}] ${describeBackoffError(err)} on claim #${claim.id}`);
+        } else {
+          console.error(
+            `[council:${persona.slug}] error on claim #${claim.id}:`,
+            err instanceof Error ? err.message : err,
+          );
+        }
+      }
+      if (DECISION_DELAY_MS > 0) {
+        await new Promise((resolve) => setTimeout(resolve, DECISION_DELAY_MS));
       }
     }
   }
 
-  console.log(`[council] Cycle complete. Stakes this cycle: ${stakesThisCycle}`);
+  console.log(
+    stakesThisCycle > 0
+      ? `[council] Cycle complete — ${stakesThisCycle} new stakes submitted.`
+      : "[council] Cycle complete — no new stakes.",
+  );
 }
+
+// ── Entry ─────────────────────────────────────────────────────────────────────
+async function main(): Promise<void> {
+  console.log("═══════════════════════════════════════════════");
+  console.log("  Mimir Council — 10 AI personas as economic actors");
+  console.log(`  Contract       : ${CONTRACT_ID}`);
+  console.log(`  Network        : Stellar ${STELLAR_NETWORK}`);
+  console.log(`  LLM            : ${activeLLMProvider()} / ${activeLLMModel()} · key=${activeLLMKeyFingerprint()}`);
+  console.log(`  Active personas: ${ACTIVE_PERSONAS.length} / ${CLASSIC_PERSONAS.length}`);
+  console.log(`  Philosophers   : ${PHILOSOPHERS_ENABLED ? `${ACTIVE_PHILOSOPHERS.length} / ${PHILOSOPHER_PERSONAS.length}` : "off"}`);
+  console.log(`  Max claims/cycle: ${MAX_CLAIMS_PER_CYCLE}`);
+  console.log(`  Decision gap   : ${DECISION_DELAY_MS / 1000}s`);
+  console.log(`  Peer reads     : ${PEER_READS_ENABLED ? `${PEER_READS_PER_PERSONA}/persona via ${PEER_READS_BASE_URL}` : "off"}`);
+  console.log(`  Peer read gap  : ${PEER_READ_DELAY_MS / 1000}s`);
+  console.log(`  Poll every     : ${POLL_INTERVAL_MS / 1000}s`);
+  console.log(`  Poll jitter    : ±${(POLL_JITTER_MS / 1000).toFixed(1)}s`);
+  console.log("───────────────────────────────────────────────");
+
+  for (const p of ALL_ACTIVE) {
+    // Public-key env differs per track, so ask the right one rather than assuming.
+    const addr = (isPhilosopher(p)
+      ? process.env[philosopherPublicEnv(p.slug)]
+      : process.env[personaPublicEnv(p)])?.split(/\s+#/)[0].trim();
+    if (!addr) {
+      console.log(`  ${p.emoji} ${p.displayName.padEnd(22)} (no public key configured)`);
+      continue;
+    }
+    // Both balances, because the two now answer different questions: XLM says
+    // "can this persona transact at all", USDC says "can it stake".
+    const balances = await readAgentBalances(addr).catch(() => null);
+    const fees = balances?.xlm === null || balances === null ? "no account" : `${balances.xlm.toFixed(2)} XLM`;
+    const bankroll = balances?.usdc == null ? "no USDC" : `${balances.usdc.toFixed(2)} USDC`;
+    console.log(
+      `  ${p.emoji} ${p.displayName.padEnd(22)} ${addr.slice(0, 5)}…${addr.slice(-4)} · ${fees} · ${bankroll}`,
+    );
+  }
+  console.log("═══════════════════════════════════════════════\n");
+
+  const safePoll = () =>
+    reportingPoll("council", "council", POLL_INTERVAL_MS / 1000, poll, { pause: "council_worker" });
+
+  await runWorkerLoop({
+    worker: "council",
+    intervalMs: POLL_INTERVAL_MS,
+    jitterMs: POLL_JITTER_MS,
+    cycle: safePoll,
+  });
+}
+
+main().catch((err) => {
+  console.error("[council] fatal:", err);
+  process.exit(1);
+});

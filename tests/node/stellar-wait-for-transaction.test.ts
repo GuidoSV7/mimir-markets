@@ -23,9 +23,11 @@ function stub(result: unknown): rpc.Server {
 }
 
 /**
- * Fake transport whose successive poll results are scripted. Each entry is
- * either a response object or an Error to throw. The last entry repeats once
- * the script is exhausted, which models a stuck or late-confirming tx.
+ * Fake transport whose successive getTransaction results are scripted. Each
+ * entry is either a response object or an Error to throw. Like the SDK's
+ * pollTransaction, one call walks the script for up to `attempts` reads,
+ * stopping at the first non-NOT_FOUND status; an Error aborts that call. The
+ * last entry repeats once the script is exhausted (a stuck or late tx).
  */
 function scriptedStub(script: Array<unknown>): {
   server: rpc.Server;
@@ -34,12 +36,18 @@ function scriptedStub(script: Array<unknown>): {
   let i = 0;
   let calls = 0;
   const server = {
-    pollTransaction: async () => {
-      calls += 1;
-      const next = script[Math.min(i, script.length - 1)];
-      i += 1;
-      if (next instanceof Error) throw next;
-      return next;
+    pollTransaction: async (_hash: string, opts?: { attempts?: number }) => {
+      const attempts = opts?.attempts ?? 30;
+      let last: unknown;
+      for (let a = 0; a < attempts; a += 1) {
+        calls += 1;
+        const next = script[Math.min(i, script.length - 1)];
+        i += 1;
+        if (next instanceof Error) throw next;
+        last = next;
+        if ((next as { status?: string }).status !== rpc.Api.GetTransactionStatus.NOT_FOUND) break;
+      }
+      return last;
     },
   } as unknown as rpc.Server;
   return { server, calls: () => calls };
@@ -128,6 +136,10 @@ test("transient RPC errors followed by success still report succeeded", async ()
     new Error("socket hang up"),
     { status: rpc.Api.GetTransactionStatus.SUCCESS },
   ]);
+  // The RPC error is reported as pending (never thrown), so the caller re-polls.
+  const first = await waitForTransaction(HASH, { server });
+  assert.equal(first.pending, true);
+  assert.equal(first.succeeded, false);
   const out = await waitForTransaction(HASH, { server });
   assert.equal(out.succeeded, true);
   assert.equal(out.pending, false);

@@ -27,7 +27,7 @@ describe("agent directory locale-aware links", () => {
       const source = readFileSync(join(root, file), "utf-8");
       assert.match(
         source,
-        /import\s+\{[^ ]*\bLink\b[^]*\}\s+from\s+("|')@\/i18n\/navigation("|')/,
+        /import\s+\{[^}]*\bLink\b[^}]*\}\s+from\s+("|')@\/i18n\/navigation("|')/,
         `${file} should import Link from @/i18n/navigation`,
       );
     });

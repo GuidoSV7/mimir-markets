@@ -110,6 +110,7 @@ Client SDKs and UI applications can map these numeric error codes or their varia
 | 38 | `InsufficientUnlocked` | `mimir-squad` | withdrawal classification | The requested amount exceeds the depositor's unlocked balance. | Request at most the unlocked balance. |
 | 39 | `IncompatibleState` | `mimir-squad` | withdrawal classification | The pool state (for example resolved or cancelled) does not permit withdrawals. | Use the claim or refund path for the pool's terminal state. |
 | 40 | `UnsupportedSchemaVersion` | `mimir-squad` | `require_schema_version` | The required storage schema version is outside the supported range. | Upgrade the indexer or read with a supported schema version (see `get_schema_descriptor`). |
+| 41 | `PageTooLarge` | `mimir-squad` | `get_entitlements_page` | `limit` exceeded `MAX_ENTITLEMENT_PAGE` (50). Refused before any entitlement is read. | Request at most 50 entitlements per page and follow the returned cursor. |
 
 Upstream reserves error **48** (`StaleClaimRevision`) for expected claim revision
 conflicts. Its guard and enum variant are not implemented in the current market

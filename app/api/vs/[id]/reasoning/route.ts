@@ -29,7 +29,7 @@ export const dynamic = "force-dynamic";
 
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
-import { REASONING_TRACKS } from "@/lib/research/categories";
+import { REASONING_TRACKS } from "@/lib/reasoning/schema";
 import { AGENT_ID_PATTERN } from "@/lib/agents/registry";
 
 

@@ -636,8 +636,6 @@ async function verifyStellarPaymentLedger(
 export { formatAtomicUsdc, transferUsdc };
 export type { AgentWallet, PaymentPayload, PaymentPayloadContext, PaymentPayloadResult, Network, SettleResponse, SupportedKind, SupportedResponse, VerifyResponse, SchemeNetworkClient, SchemeNetworkFacilitator, SchemeNetworkServer, FacilitatorClient, X402_NETWORK, X402_SCHEME };
 
-// ── Decision trace (privacy-safe) ─────────────────────────────────────────────
-
 /** Ed25519 check. Fails closed on anything malformed, like `lib/stellar-message.ts`. */
 function verifyProofSignature(proof: StellarPaymentProof, message: string): boolean {
   if (!/^[A-Za-z0-9+/]+={0,2}$/.test(proof.signature)) return false;

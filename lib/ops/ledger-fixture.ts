@@ -104,6 +104,3 @@ export function replayLedgerFixture(fixture: LedgerFixture): LedgerReplayArtifac
     rows,
   };
 }
-export function ledgerFixtureToClaimOnChainRows(fixture: LedgerFixture): LedgerReplayArtifact["rows"] {
-  return replayLedgerFixture(fixture).rows;
-}

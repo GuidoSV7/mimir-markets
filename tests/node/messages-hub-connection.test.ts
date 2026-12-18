@@ -3,8 +3,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 
-import { getMessagesHubConnectionState } from "../../lib/xmtp/messages-hub-state.ts";
-import { sendXmtpTextWithAck } from "../../lib/xmtp/send-message.ts";
+import { getMessagesHubConnectionState } from "../../lib/xmtp/messages-hub-state";
+import { sendXmtpTextWithAck } from "../../lib/xmtp/send-message";
 
 test("unsupported signing is distinct from an unavailable XMTP transport", () => {
   assert.deepEqual(

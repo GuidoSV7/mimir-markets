@@ -16,6 +16,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import type { ClaimRow } from "../../lib/db";
+import type { ClaimData } from "../../lib/contract";
+
 // ---------------------------------------------------------------------------
 // Helpers that mirror the production logic in vs-index.ts
 // ---------------------------------------------------------------------------
@@ -306,7 +309,7 @@ function makeTestClaim(id: number, overrides: Partial<ClaimRow> = {}): ClaimRow 
 async function insertTestClaimsViaDb(claims: ClaimRow[]): Promise<void> {
   const db = await import("../../lib/db");
   for (const claim of claims) {
-    await db.upsertClaim(claim);
+    await db.upsertClaim(claim as unknown as ClaimData);
   }
 }
 
@@ -453,7 +456,7 @@ test.skip("getClaimsByFilter: cursor pagination works with filters", async () =>
   const db = await import("../../lib/db");
   // First page: limit 10, no cursor
   console.log("DEBUG: About to query first page");
-  let rows = await db.getClaimsByFilter({ category: "sports", limit: 10 });
+  let rows = await db.getClaimsByFilter({ categories: ["sports"], limit: 10 });
   console.log("DEBUG FIRST PAGE: got", rows.length, "rows");
   if (rows.length > 0) {
     console.log("DEBUG FIRST PAGE first id:", rows[0].id);
@@ -464,7 +467,7 @@ test.skip("getClaimsByFilter: cursor pagination works with filters", async () =>
   
   // Second page: cursor = last id from first page
   vsResetRecorded();
-  rows = await db.getClaimsByFilter({ category: "sports", cursor: 91, limit: 10 });
+  rows = await db.getClaimsByFilter({ categories: ["sports"], cursor: 91, limit: 10 });
   console.log("DEBUG SECOND PAGE: got", rows.length, "rows");
   if (rows.length > 0) {
     console.log("DEBUG SECOND PAGE first id:", rows[0].id);
@@ -582,7 +585,7 @@ test("VS API route: combines all parameters correctly", async () => {
   assert.deepEqual(params.states, ["open", "active"]);
   assert.equal(params.creator, "GBTEST");
   assert.equal(params.sort, "expiring");
-  assert.equal(params.cursor, 100);
+  assert.equal(params.cursor, "100"); // raw; GET decodes legacy numeric and HMAC-bound cursors
   assert.equal(params.limit, 50);
   assert.equal(params.forceRefresh, true);
 });

@@ -12,7 +12,8 @@ import Anthropic from "@anthropic-ai/sdk";
 
 import { createLLMRouter } from "./llm/router";
 
-export type { LLMProvider } from "./llm/router";
+import type { LLMProvider } from "./llm/router";
+export type { LLMProvider };
 
 export interface CallLLMOptions {
   /** Max output tokens. Defaults to 1024. */

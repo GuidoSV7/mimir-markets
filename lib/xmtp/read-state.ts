@@ -25,7 +25,7 @@ export const READ_STATE_MAX_PAYLOAD_CHARS = 64_000;
 /** Map of thread id -> last-read timestamp (ms). */
 export type ReadStateMap = Record<string, number>;
 
-type StorageLike = Pick<Storage, "getItem" | "setItem">;
+type StorageLike = Pick<Storage, "getItem" | "setItem"> & Partial<Pick<Storage, "removeItem">>;
 
 function getStorage(): StorageLike | null {
   try {
