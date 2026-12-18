@@ -50,7 +50,7 @@ import { callLLM, activeLLMProvider, activeLLMModel, activeLLMKeyFingerprint, pi
 import { INJECTION_GUARD, fenceUntrusted } from "../../lib/prompt-safety";
 import { fetchLaunchEvents, fetchWeatherEvents, type LaunchEvent, type WeatherEvent } from "./sources";
 import { fetchCryptoEvents, fetchSportsEvents, fetchStockEvents, type CryptoEvent, type SportEvent, type StockEvent } from "./sources";
-import { extractUsdThresholds, cryptoThresholdReason, formatUsd } from "./thresholds";
+import { extractUsdThresholds } from "./thresholds";
 import { filterDuplicateCandidates, buildCandidateSignature, normalizeComparableText, normalizeResolutionUrl, type ExistingClaimSignature } from "./dedupe";
 import { draftClaimCandidates } from "./drafting";
 import {
@@ -236,6 +236,30 @@ function formatUsd(value: number): string {
   if (value >= 1000) return value.toLocaleString("en-US", { maximumFractionDigits: 0 });
   if (value >= 1) return value.toLocaleString("en-US", { maximumFractionDigits: 2 });
   return value.toLocaleString("en-US", { maximumFractionDigits: 4 });
+}
+
+/** Live-price guard: at least one USD threshold must sit within the configured ratio band of the current price. */
+export function cryptoThresholdReason(candidate: ClaimCandidate, event: CryptoEvent): string | null {
+  if (!Number.isFinite(event.priceUsd) || event.priceUsd <= 0) {
+    return `missing live CoinGecko price for ${event.symbol}`;
+  }
+
+  const text = [
+    candidate.question,
+    candidate.settlementRule,
+  ].join("\n");
+  const thresholds = extractUsdThresholds(text).map((t) => t.value);
+  if (thresholds.length === 0) return "no explicit USD price threshold found";
+
+  const low = event.priceUsd * CRYPTO_MIN_THRESHOLD_RATIO;
+  const high = event.priceUsd * CRYPTO_MAX_THRESHOLD_RATIO;
+  const realistic = thresholds.some((threshold) => threshold >= low && threshold <= high);
+  if (!realistic) {
+    const rendered = thresholds.map((threshold) => `$${formatUsd(threshold)}`).join(", ");
+    return `${rendered} outside live ${event.symbol} guard ($${formatUsd(low)}-$${formatUsd(high)}, current=$${formatUsd(event.priceUsd)})`;
+  }
+
+  return null;
 }
 
 // ── Source fetchers ───────────────────────────────────────────────────────────

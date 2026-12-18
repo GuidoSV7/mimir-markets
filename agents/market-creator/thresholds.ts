@@ -21,7 +21,7 @@ const SUFFIXES: Record<string, number> = {
 /**
  * Extract every USD threshold mentioned in a string.
  *
- * Handles the forms the LLM actually emits: `$1200`, `$1,200`, $1200`,
+ * Handles the forms the LLM actually emits: `$1200`, `$1,200`,
  * $120k, $1.2m, $1.2b, and decimals like $0.50.
  */
 export function extractUsdThresholds(text: string): ExtractedThreshold[] {
@@ -31,7 +31,7 @@ export function extractUsdThresholds(text: string): ExtractedThreshold[] {
   // Match $ followed by a number with optional commas/decimals and an optional
   // magnitude suffix (k/m/b). Word boundary at the end so $120k doesn't match
   // the "120" prefix as a separate entry.
-  const pattern = /\$\s?(\d{1,3}(?:,\d{3})*)(?:\.(\d+))?\s*([kKmMbG])?(?![A-Za-z0-9])/g;
+  const pattern = /\$\s?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?\s*([kKmMbB])?(?![A-Za-z0-9])/g;
 
   let match: RegExpExecArray | null;
   while ((match = pattern.exec(text)) !== null) {
