@@ -32,6 +32,9 @@
  * source time zone as metadata. Ambiguous local-only deadlines are rejected.
  */
 
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { sha256Hex } from "../../lib/content-hash";
 import {
   interpretDeadline,
   parseExplicitDeadline,
@@ -588,6 +591,506 @@ export function invalidateIncompatibleKeys(
     }
   }
   return removed;
+}
+
+// ── Durable market creation intents (#1006) ───────────────────────────────────
+//
+// A creation intent binds a drafted market to a deterministic deduplication
+// identity and a digest of its terms, persisted before signing, so an ambiguous
+// or retried submission is reconciled into the existing intent instead of
+// producing a second market. The intent digest is separate from the statement
+// revision digest (candidate.statementDigest) that verifyStatementForSigning checks.
+
+export type IntentStatus =
+  | "draft"
+  | "reviewed"
+  | "persisted"
+  | "signing"
+  | "submitted"
+  | "created"
+  | "reconciled"
+  | "duplicate"
+  | "rejected";
+
+export interface MarketCreationIntent {
+  /** Deterministic deduplication identity for this market creation intent. */
+  id: string;
+  /** Cryptographic digest of the reviewed canonical statement before signing. */
+  statementDigest: string;
+  /** Canonical market question. */
+  question: string;
+  /** Target resolution URL. */
+  resolutionUrl: string;
+  /** Canonical deadline (ISO 8601 string). */
+  deadline: string;
+  /** Market category (e.g. crypto, sports, stocks, weather). */
+  category?: string;
+  /** Creator position statement. */
+  creatorPosition?: string;
+  /** Counter position statement. */
+  counterPosition?: string;
+  /** Settlement rule. */
+  settlementRule?: string;
+  /** Review quality score. */
+  qualityScore?: number;
+  /** Lifecycle status of the creation intent. */
+  status: IntentStatus;
+  /** Known alternate phrasings or ambiguous submissions reconciled into this intent. */
+  aliases?: string[];
+  /** Parent or canonical intent ID if this intent was reconciled into another. */
+  reconciledWithId?: string;
+  /** On-chain claim ID once created. */
+  claimId?: number;
+  /** On-chain transaction hash or explorer link. */
+  txHash?: string;
+  /** Creation timestamp (ms). */
+  createdAt: number;
+  /** Last updated timestamp (ms). */
+  updatedAt: number;
+}
+
+export interface ReconciliationResult {
+  action: "create" | "reconcile" | "duplicate";
+  intentId: string;
+  intent: MarketCreationIntent;
+  matchedBy?: "exact_identity" | "statement_digest" | "normalized_question" | "resolution_source" | "existing_claim";
+  existingClaimId?: number;
+  reason?: string;
+}
+
+export interface DurableIntentStoreOptions {
+  /** Optional directory to persist intents durably on disk. */
+  stateDir?: string;
+}
+
+/**
+ * Question key for intent identity: folds currency notation ($100k, $100,000) and
+ * common tickers before the shared comparable-text normalisation. Kept private so
+ * the versioned batch signatures (NORMALIZATION_POLICY_VERSION) are unchanged.
+ */
+function intentQuestionKey(value: unknown): string {
+  if (typeof value !== "string" || !value) return "";
+  const folded = value
+    .toLowerCase()
+    .replace(/\$\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s*k\b/g, (_m, n: string) => `${n.replace(/,/g, "")}000 usd`)
+    .replace(/\$\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s*m\b/g, (_m, n: string) => `${n.replace(/,/g, "")}000000 usd`)
+    .replace(/\$\s*([0-9][0-9,]*(?:\.[0-9]+)?)/g, (_m, n: string) => `${n.replace(/,/g, "")} usd`)
+    .replace(/\bbtc\b/g, "bitcoin")
+    .replace(/\beth\b/g, "ethereum")
+    .replace(/\bsol\b/g, "solana");
+  return normalizeComparableText(folded);
+}
+
+/** Deadline key for intent identity: canonical UTC when interpretable, else the trimmed raw value. */
+function intentDeadlineKey(deadline: unknown): string {
+  if (deadline === undefined || deadline === null || deadline === "") return "";
+  if (typeof deadline === "number") {
+    const ms = deadline < 1e11 ? deadline * 1000 : deadline;
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : "";
+  }
+  const raw = String(deadline).trim();
+  return normaliseDeadline(raw) || raw.toLowerCase();
+}
+
+/**
+ * Derive a deterministic deduplication identity for a candidate.
+ * Combines normalized question, normalized resolution URL, canonical deadline, and category.
+ */
+export function buildDeduplicationIdentity(candidate: CandidateLike): string {
+  const questionKey = intentQuestionKey(candidate.question ?? candidate.title);
+  const urlKey = normalizeResolutionUrl(candidate.resolutionUrl);
+  const deadlineKey = intentDeadlineKey(candidate.deadline);
+  const categoryKey = String(candidate.category ?? "").trim().toLowerCase();
+
+  const payload = [
+    "intent_dedupe_v1",
+    questionKey,
+    urlKey,
+    deadlineKey,
+    categoryKey,
+  ].join("\u001f");
+
+  return sha256Hex(payload);
+}
+
+/**
+ * Compute the cryptographic content digest of a reviewed statement before signing.
+ * Covers all statement terms: question, resolution source, deadline, category,
+ * positions, and settlement rules.
+ */
+export function computeStatementDigest(candidate: CandidateLike): string {
+  const payload = JSON.stringify({
+    category: String(candidate.category ?? "").trim().toLowerCase(),
+    counterPosition: String(candidate.counterPosition ?? "").trim(),
+    creatorPosition: String(candidate.creatorPosition ?? "").trim(),
+    deadline: intentDeadlineKey(candidate.deadline),
+    question: String(candidate.question ?? candidate.title ?? "").trim(),
+    resolutionUrl: normalizeResolutionUrl(candidate.resolutionUrl),
+    settlementRule: String(candidate.settlementRule ?? "").trim(),
+  });
+  return sha256Hex(payload);
+}
+
+// ── Ambiguity detection and reconciliation ────────────────────────────────────
+
+/**
+ * Check if a submission is an ambiguous variant of an existing candidate or intent.
+ */
+export function isAmbiguousMatch(
+  candidate: CandidateLike,
+  target: CandidateLike | MarketCreationIntent,
+): boolean {
+  const candQuestion = intentQuestionKey(candidate.question ?? candidate.title);
+  const targetQuestion = intentQuestionKey(target.question ?? (target as CandidateLike).title);
+  if (!candQuestion || !targetQuestion) return false;
+
+  const candUrl = normalizeResolutionUrl(candidate.resolutionUrl);
+  const targetUrl = normalizeResolutionUrl(target.resolutionUrl);
+
+  // If questions are comparable matches under normalization
+  if (candQuestion === targetQuestion) {
+    // If URLs are both provided and match, or one is omitted, it's an ambiguous match
+    if (!candUrl || !targetUrl || candUrl === targetUrl) {
+      return true;
+    }
+  }
+
+  // If same resolution URL and same category, check for question substring containment
+  const candCat = String(candidate.category ?? "").trim().toLowerCase();
+  const targetCat = String(target.category ?? "").trim().toLowerCase();
+  if (candUrl && targetUrl && candUrl === targetUrl && candCat === targetCat) {
+    if (candQuestion.includes(targetQuestion) || targetQuestion.includes(candQuestion)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Reconcile a candidate submission against existing intents and on-chain claims.
+ * Ambiguous submissions are reconciled into existing intents instead of creating duplicates.
+ */
+export function reconcileSubmission(
+  candidate: CandidateLike,
+  existingIntents: readonly MarketCreationIntent[],
+  existingClaims: readonly ExistingClaimSignature[] = [],
+): ReconciliationResult {
+  const id = buildDeduplicationIdentity(candidate);
+  const statementDigest = computeStatementDigest(candidate);
+  const question = String(candidate.question ?? candidate.title ?? "").trim();
+  const resolutionUrl = normalizeResolutionUrl(candidate.resolutionUrl);
+  const deadline = intentDeadlineKey(candidate.deadline);
+  const now = Date.now();
+
+  // 1. Check exact deduplication identity against existing intents
+  const exactIntent = existingIntents.find((intent) => intent.id === id);
+  if (exactIntent) {
+    if (question && !exactIntent.aliases?.includes(question)) {
+      exactIntent.aliases = [...(exactIntent.aliases ?? []), question];
+    }
+    return {
+      action: "duplicate",
+      intentId: exactIntent.id,
+      intent: exactIntent,
+      matchedBy: "exact_identity",
+      reason: "Submission matches an existing creation intent identity exactly",
+    };
+  }
+
+  // 2. Check statement digest against existing intents
+  const digestIntent = existingIntents.find(
+    (intent) => intent.statementDigest === statementDigest,
+  );
+  if (digestIntent) {
+    if (question && !digestIntent.aliases?.includes(question)) {
+      digestIntent.aliases = [...(digestIntent.aliases ?? []), question];
+    }
+    return {
+      action: "duplicate",
+      intentId: digestIntent.id,
+      intent: digestIntent,
+      matchedBy: "statement_digest",
+      reason: "Submission matches an existing creation intent statement digest",
+    };
+  }
+
+  // 3. Reconcile against on-chain active claims
+  const candQuestionKey = intentQuestionKey(candidate.question ?? candidate.title);
+  const candUrlKey = normalizeResolutionUrl(candidate.resolutionUrl);
+  const candCategory = String(candidate.category ?? "").trim().toLowerCase();
+
+  for (const claim of existingClaims) {
+    const categoryMatches = !claim.category || claim.category.toLowerCase().trim() === candCategory;
+    const questionMatches = claim.questionKey && claim.questionKey === candQuestionKey;
+    const sourceMatches = claim.resolutionUrlKey && claim.resolutionUrlKey === candUrlKey;
+
+    if (categoryMatches && (questionMatches || (sourceMatches && candQuestionKey.length > 0 && claim.questionKey.includes(candQuestionKey)))) {
+      const syntheticIntent: MarketCreationIntent = {
+        id,
+        statementDigest,
+        question,
+        resolutionUrl,
+        deadline,
+        category: candCategory,
+        status: "reconciled",
+        claimId: claim.id,
+        aliases: [question],
+        createdAt: now,
+        updatedAt: now,
+      };
+      return {
+        action: "reconcile",
+        intentId: id,
+        intent: syntheticIntent,
+        matchedBy: "existing_claim",
+        existingClaimId: claim.id,
+        reason: `Reconciled ambiguous submission with active on-chain claim #${claim.id}`,
+      };
+    }
+  }
+
+  // 4. Check ambiguous matches against existing intents
+  for (const intent of existingIntents) {
+    if (isAmbiguousMatch(candidate, intent)) {
+      if (question && !intent.aliases?.includes(question)) {
+        intent.aliases = [...(intent.aliases ?? []), question];
+        intent.updatedAt = now;
+      }
+      return {
+        action: "reconcile",
+        intentId: intent.id,
+        intent,
+        matchedBy: "normalized_question",
+        reason: `Reconciled ambiguous submission into canonical intent ${intent.id}`,
+      };
+    }
+  }
+
+  // 5. New unique intent
+  const newIntent: MarketCreationIntent = {
+    id,
+    statementDigest,
+    question,
+    resolutionUrl,
+    deadline,
+    category: candCategory || undefined,
+    creatorPosition: candidate.creatorPosition ? String(candidate.creatorPosition) : undefined,
+    counterPosition: candidate.counterPosition ? String(candidate.counterPosition) : undefined,
+    settlementRule: candidate.settlementRule ? String(candidate.settlementRule) : undefined,
+    qualityScore: typeof candidate.qualityScore === "number" ? candidate.qualityScore : undefined,
+    status: "draft",
+    aliases: question ? [question] : [],
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  return {
+    action: "create",
+    intentId: id,
+    intent: newIntent,
+  };
+}
+
+// ── Durable Intent Store ──────────────────────────────────────────────────────
+
+export class DurableIntentStore {
+  private readonly stateDir?: string;
+  private readonly memoryIntents = new Map<string, MarketCreationIntent>();
+
+  constructor(options: DurableIntentStoreOptions = {}) {
+    this.stateDir = options.stateDir ?? process.env.MARKET_CREATOR_STATE_DIR;
+    if (this.stateDir) {
+      try {
+        mkdirSync(this.stateDir, { recursive: true });
+        this.loadFromDisk();
+      } catch (err) {
+        console.warn(
+          `[dedupe] Warning: could not initialize intent store directory ${this.stateDir}:`,
+          err instanceof Error ? err.message : err,
+        );
+      }
+    }
+  }
+
+  private getStoreFilePath(): string | null {
+    if (!this.stateDir) return null;
+    return path.join(this.stateDir, "creation-intents.json");
+  }
+
+  private loadFromDisk(): void {
+    const filePath = this.getStoreFilePath();
+    if (!filePath || !existsSync(filePath)) return;
+    try {
+      const raw = readFileSync(filePath, "utf8");
+      const list = JSON.parse(raw) as MarketCreationIntent[];
+      if (Array.isArray(list)) {
+        for (const item of list) {
+          if (item && item.id) {
+            this.memoryIntents.set(item.id, item);
+          }
+        }
+      }
+    } catch (err) {
+      console.warn(
+        `[dedupe] Warning: failed to load creation intents from ${filePath}:`,
+        err instanceof Error ? err.message : err,
+      );
+    }
+  }
+
+  private persistToDisk(): void {
+    const filePath = this.getStoreFilePath();
+    if (!filePath) return;
+    try {
+      const list = Array.from(this.memoryIntents.values());
+      writeFileSync(filePath, JSON.stringify(list, null, 2), "utf8");
+    } catch (err) {
+      console.warn(
+        `[dedupe] Warning: failed to persist creation intents to ${filePath}:`,
+        err instanceof Error ? err.message : err,
+      );
+    }
+  }
+
+  public listIntents(): MarketCreationIntent[] {
+    return Array.from(this.memoryIntents.values());
+  }
+
+  public getIntent(id: string): MarketCreationIntent | null {
+    return this.memoryIntents.get(id) ?? null;
+  }
+
+  public getIntentByDigest(statementDigest: string): MarketCreationIntent | null {
+    for (const intent of this.memoryIntents.values()) {
+      if (intent.statementDigest === statementDigest) {
+        return intent;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Persist the reviewed statement digest before signing.
+   * Ensures the reviewed candidate is bound to its deterministic identity and digest.
+   */
+  public persistReviewedDigest(
+    candidate: CandidateLike,
+    statementDigest?: string,
+  ): MarketCreationIntent {
+    const id = buildDeduplicationIdentity(candidate);
+    const digest = statementDigest ?? computeStatementDigest(candidate);
+    if (!digest || !/^[0-9a-fA-F]{64}$/.test(digest)) {
+      throw new Error(`Invalid statement digest: expected 64 hex characters, got "${digest}"`);
+    }
+
+    const now = Date.now();
+    const existing = this.memoryIntents.get(id);
+
+    const intent: MarketCreationIntent = {
+      id,
+      statementDigest: digest,
+      question: String(candidate.question ?? candidate.title ?? existing?.question ?? "").trim(),
+      resolutionUrl: normalizeResolutionUrl(candidate.resolutionUrl ?? existing?.resolutionUrl),
+      deadline: intentDeadlineKey(candidate.deadline ?? existing?.deadline),
+      category: String(candidate.category ?? existing?.category ?? "").trim().toLowerCase() || undefined,
+      creatorPosition: candidate.creatorPosition ? String(candidate.creatorPosition) : existing?.creatorPosition,
+      counterPosition: candidate.counterPosition ? String(candidate.counterPosition) : existing?.counterPosition,
+      settlementRule: candidate.settlementRule ? String(candidate.settlementRule) : existing?.settlementRule,
+      qualityScore: typeof candidate.qualityScore === "number" ? candidate.qualityScore : existing?.qualityScore,
+      status: "reviewed",
+      aliases: existing?.aliases ?? [String(candidate.question ?? candidate.title ?? "").trim()].filter(Boolean),
+      claimId: existing?.claimId,
+      txHash: existing?.txHash,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    };
+
+    this.memoryIntents.set(id, intent);
+    this.persistToDisk();
+    return intent;
+  }
+
+  /**
+   * Guard called immediately prior to on-chain signing.
+   * Fails closed if the reviewed statement digest has not been persisted,
+   * or if the statement has drifted from the persisted digest.
+   */
+  public prepareForSigning(id: string, expectedDigest?: string): MarketCreationIntent {
+    const intent = this.memoryIntents.get(id);
+    if (!intent) {
+      throw new Error(
+        `Cannot sign market creation: no persisted intent found for identity ${id}. ` +
+        `The reviewed statement digest must be persisted before signing.`,
+      );
+    }
+    if (intent.status === "created") {
+      throw new Error(`Intent ${id} has already been created on-chain (claim #${intent.claimId})`);
+    }
+    if (expectedDigest && intent.statementDigest !== expectedDigest) {
+      throw new Error(
+        `Statement digest mismatch for intent ${id}: ` +
+        `persisted ${intent.statementDigest} vs signing candidate ${expectedDigest}`,
+      );
+    }
+
+    intent.status = "signing";
+    intent.updatedAt = Date.now();
+    this.persistToDisk();
+    return intent;
+  }
+
+  /**
+   * Mark an intent as created on chain after successful transaction broadcast.
+   */
+  public markCreated(id: string, claimId: number, txHash?: string): MarketCreationIntent {
+    const intent = this.memoryIntents.get(id);
+    if (!intent) {
+      throw new Error(`Cannot mark unknown intent ${id} as created`);
+    }
+    intent.status = "created";
+    intent.claimId = claimId;
+    if (txHash) intent.txHash = txHash;
+    intent.updatedAt = Date.now();
+    this.persistToDisk();
+    return intent;
+  }
+
+  /**
+   * Reconcile an incoming candidate submission against stored intents.
+   */
+  public reconcile(
+    candidate: CandidateLike,
+    existingClaims: readonly ExistingClaimSignature[] = [],
+  ): ReconciliationResult {
+    const result = reconcileSubmission(
+      candidate,
+      Array.from(this.memoryIntents.values()),
+      existingClaims,
+    );
+
+    if (result.action === "create") {
+      this.memoryIntents.set(result.intent.id, result.intent);
+      this.persistToDisk();
+    } else if (result.action === "reconcile" || result.action === "duplicate") {
+      this.memoryIntents.set(result.intent.id, result.intent);
+      this.persistToDisk();
+    }
+
+    return result;
+  }
+
+  public clear(): void {
+    this.memoryIntents.clear();
+    const filePath = this.getStoreFilePath();
+    if (filePath && existsSync(filePath)) {
+      try {
+        writeFileSync(filePath, "[]", "utf8");
+      } catch {
+        // ignore in test teardown
+      }
+    }
+  }
 }
 
 export {

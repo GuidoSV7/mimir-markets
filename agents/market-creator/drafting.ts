@@ -19,6 +19,13 @@ import {
   hasInvalidTextEncoding,
 } from "./dedupe.js";
 import {
+  computeStatementDigest,
+  buildDeduplicationIdentity,
+  reconcileSubmission,
+  type MarketCreationIntent,
+  type ReconciliationResult,
+} from "./dedupe.js";
+import {
   bumpCategoryUsage,
   checkCategoryCreatorCap,
   normalizeCategory,
@@ -89,6 +96,10 @@ export interface ClaimCandidate {
   statementDigest?: string;
   sourceCommitment?: string;
   revisionReview?: StatementRevisionReview;
+  /** Deterministic deduplication identity of the market creation intent (#1006). */
+  deduplicationId?: string;
+  /** Digest of the creation intent's terms; distinct from the revision `statementDigest`. */
+  intentDigest?: string;
   [key: string]: unknown;
 }
 
@@ -1823,7 +1834,7 @@ export function parseDraftedCandidates(raw: string): ClaimCandidate[] {
     const interpreted = interpretDeadline(rawDeadline, zoneField.zone);
     if (!interpreted) continue;
 
-    out.push({
+    const candidate: ClaimCandidate = {
       question,
       resolutionUrl,
       deadline: interpreted.canonicalUtc,
@@ -1831,9 +1842,43 @@ export function parseDraftedCandidates(raw: string): ClaimCandidate[] {
       deadlineInterpretation: interpreted,
       category: typeof rec.category === "string" ? rec.category : undefined,
       threshold: typeof rec.threshold === "number" ? rec.threshold : undefined,
-    });
+      creatorPosition: typeof rec.creatorPosition === "string" ? rec.creatorPosition : undefined,
+      counterPosition: typeof rec.counterPosition === "string" ? rec.counterPosition : undefined,
+      settlementRule: typeof rec.settlementRule === "string" ? rec.settlementRule : undefined,
+      qualityScore: typeof rec.qualityScore === "number" ? rec.qualityScore : undefined,
+    } as ClaimCandidate;
+    candidate.intentDigest = computeStatementDigest(candidate);
+    candidate.deduplicationId = buildDeduplicationIdentity(candidate);
+    out.push(candidate);
   }
   return out;
+}
+
+/**
+ * Create a durable market creation intent from a drafted candidate.
+ */
+export function createMarketCreationIntent(
+  candidate: ClaimCandidate,
+  options?: { qualityScore?: number; status?: MarketCreationIntent["status"] },
+): MarketCreationIntent {
+  const statementDigest = computeStatementDigest(candidate);
+  const id = buildDeduplicationIdentity(candidate);
+  const now = Date.now();
+  return {
+    id,
+    statementDigest,
+    question: candidate.question,
+    resolutionUrl: candidate.resolutionUrl,
+    deadline: String(candidate.deadline ?? ""),
+    category: candidate.category,
+    creatorPosition: candidate.creatorPosition,
+    counterPosition: candidate.counterPosition,
+    settlementRule: candidate.settlementRule,
+    qualityScore: options?.qualityScore ?? candidate.qualityScore,
+    status: options?.status ?? "draft",
+    createdAt: now,
+    updatedAt: now,
+  };
 }
 
 /**
@@ -1884,7 +1929,15 @@ export async function draftClaimCandidatesWithRetry(
  * Exported for tests and for callers that want to inspect threshold
  * mentions in a drafted question without running the full filter.
  */
-export { extractUsdThresholds, cryptoThresholdReason };
+export {
+  extractUsdThresholds,
+  cryptoThresholdReason,
+  computeStatementDigest,
+  buildDeduplicationIdentity,
+  reconcileSubmission,
+  type MarketCreationIntent,
+  type ReconciliationResult,
+};
 
 // ── Creator decision reporting ────────────────────────────────────────────────
 

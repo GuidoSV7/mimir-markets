@@ -56,7 +56,16 @@ import { INJECTION_GUARD, fenceUntrusted } from "../../lib/prompt-safety";
 import { fetchLaunchEvents, fetchWeatherEvents, type LaunchEvent, type WeatherEvent } from "./sources";
 import { fetchCryptoEvents, fetchSportsEvents, fetchStockEvents, type CryptoEvent, type SportEvent, type StockEvent } from "./sources";
 import { extractUsdThresholds } from "./thresholds";
-import { filterDuplicateCandidates, buildCandidateSignature, normalizeComparableText, normalizeResolutionUrl, type ExistingClaimSignature } from "./dedupe";
+import {
+  filterDuplicateCandidates,
+  buildCandidateSignature,
+  buildDeduplicationIdentity,
+  computeStatementDigest,
+  DurableIntentStore,
+  normalizeComparableText,
+  normalizeResolutionUrl,
+  type ExistingClaimSignature,
+} from "./dedupe";
 import {
   draftClaimCandidates,
   reviewStatementRevision,
@@ -242,6 +251,11 @@ const PREFLIGHT_DELAY_MS = Number(process.env.MARKET_CREATOR_PREFLIGHT_DELAY_MS 
 
 requireEnv(["CREATOR_SECRET"]);
 requireAnyLLMKey();
+
+// Durable creation intents; persisted to disk when MARKET_CREATOR_STATE_DIR is set.
+const INTENT_STORE = new DurableIntentStore({
+  stateDir: process.env.MARKET_CREATOR_STATE_DIR,
+});
 
 const CREATOR_PAYER  = payingWalletFor(CREATOR);
 
@@ -535,6 +549,15 @@ async function createClaim(candidate: ClaimCandidate): Promise<string | null> {
     return null;
   }
 
+  // The creation intent must be persisted (and unchanged) before signing; fail closed.
+  const intentId = buildDeduplicationIdentity(candidate);
+  try {
+    INTENT_STORE.prepareForSigning(intentId, computeStatementDigest(candidate));
+  } catch (err) {
+    console.warn(`[market-creator] Reject signing — ${err instanceof Error ? err.message : String(err)}`);
+    return null;
+  }
+
   const params: CreateClaimParams = {
     question:              candidate.question,
     creator_position:      candidate.creatorPosition,
@@ -576,6 +599,7 @@ async function createClaim(candidate: ClaimCandidate): Promise<string | null> {
     const result = rawResult as { claimId: number; txHash: string; explorerUrl?: string } | undefined;
     if (!result) return null;
     console.log(`[market-creator]   claim id #${result.claimId}`);
+    INTENT_STORE.markCreated(intentId, result.claimId, result.txHash);
     return result.explorerUrl ?? result.txHash;
   } catch (err) {
     if (err instanceof BackoffError) {
@@ -729,13 +753,9 @@ async function recordProposal(
     oddsMode: "pool",
     maxChallengers: DEFAULT_MAX_CHALLENGERS,
   });
-  // Deterministic id from the market's identity, so a retried run inserts nothing
-  // new — shadow precision must not be measured against duplicates.
-  const proposalId = sha256Hex(
-    [candidate.question, candidate.resolutionUrl, String(deadline), candidate.category].join(
-      UNIT_SEPARATOR,
-    ),
-  );
+  // Deterministic deduplication identity from canonical statement terms, so a
+  // retried run inserts nothing new — shadow precision must not be measured against duplicates.
+  const proposalId = buildDeduplicationIdentity(candidate);
 
   try {
     await insertMarketProposal({
@@ -994,6 +1014,18 @@ async function run(): Promise<void> {
       );
       continue;
     }
+
+    // Reconcile ambiguous or retried submissions before proceeding to create.
+    const reconciliation = INTENT_STORE.reconcile(candidate, joinableClaims);
+    if (reconciliation.action === "reconcile" || reconciliation.action === "duplicate") {
+      console.log(
+        `[market-creator] Reconciled ambiguous submission (${reconciliation.matchedBy ?? "duplicate"}): ` +
+          `"${candidate.question.slice(0, 60)}..." -> intent ${reconciliation.intentId}`,
+      );
+      continue;
+    }
+    // Persist the reviewed intent digest before signing.
+    INTENT_STORE.persistReviewedDigest(candidate, computeStatementDigest(candidate));
 
     // Record the decision in the canonical schema BEFORE acting on it (§10.4), so
     // a run that dies mid-create still leaves the proposal it was acting on.
