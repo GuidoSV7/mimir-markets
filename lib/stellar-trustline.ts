@@ -64,6 +64,7 @@ import {
   type StellarSigner,
 } from "./stellar";
 import { USDC_CODE, USDC_ISSUER, usdcAsset } from "./usdc";
+import { isUncertainSubmissionError } from "./wallet-submission-recovery";
 import {
   getBrowserWalletSigningCoordinator,
   resolveUncoordinatedSignTransaction,
@@ -349,6 +350,34 @@ export interface EnsureUsdcTrustlineOptions {
     loadAccount: HorizonAccountLoader;
     submitTransaction?: HorizonTransactionSubmitter;
   };
+  /** Optional trustline reader override for testing. */
+  readTrustline?: (address: string) => Promise<TrustlineState>;
+}
+
+/** Read/submit server override accepted by {@link ensureUsdcTrustline}. */
+export type HorizonTrustlineServer = NonNullable<EnsureUsdcTrustlineOptions["server"]>;
+
+/**
+ * Thrown when a signed USDC trustline transaction was submitted to Horizon,
+ * but a transport/timeout error left the on-chain outcome uncertain.
+ *
+ * Exposes the deterministic transaction `hash` and explicitly sets
+ * `canResubmit = false` so wallet flows reconcile instead of prompting the
+ * user to resubmit a possibly successful transaction.
+ */
+export class UncertainTrustlineSubmissionError extends Error {
+  readonly hash: string;
+  readonly status = "uncertain-submission" as const;
+  readonly canResubmit = false as const;
+
+  constructor(hash: string, cause?: unknown) {
+    super(
+      `USDC trustline transaction ${hash} may have already succeeded on Stellar. Do not resubmit; reconcile status first.`,
+      cause !== undefined ? { cause } : undefined,
+    );
+    this.name = "UncertainTrustlineSubmissionError";
+    this.hash = hash;
+  }
 }
 
 export interface HorizonSubmitResult {
@@ -385,10 +414,12 @@ export async function ensureUsdcTrustline(
     );
   }
 
-  const existing = await readUsdcTrustline(
-    signer.publicKey,
-    options.horizon ? { server: options.horizon } : options.loadAccount || options.server ? options : {},
-  );
+  const existing = options.readTrustline
+    ? await options.readTrustline(signer.publicKey)
+    : await readUsdcTrustline(
+        signer.publicKey,
+        options.horizon ? { server: options.horizon } : options.loadAccount || options.server ? options : {},
+      );
   if (existing.status === "ready") return { added: false };
   if (existing.status === "unfunded") {
     throw new Error(
@@ -404,6 +435,7 @@ export async function ensureUsdcTrustline(
         : null;
 
   const execute = async (): Promise<{ added: boolean; hash?: string }> => {
+    let submittedHash: string | undefined;
     try {
       const horizon = options.horizon ?? (options.server?.submitTransaction || options.submitTransaction ? null : createHorizonServer());
       const rawAccount = horizon
@@ -438,6 +470,7 @@ export async function ensureUsdcTrustline(
     });
 
     const signed = TransactionBuilder.fromXDR(signedTxXdr, NETWORK_PASSPHRASE);
+      submittedHash = signed.hash().toString("hex");
       const submit =
         options.submitTransaction ??
         options.server?.submitTransaction ??
@@ -445,8 +478,12 @@ export async function ensureUsdcTrustline(
         ((tx: any) => (horizon ?? createHorizonServer()).submitTransaction(tx));
       const result = await submit(signed);
       invalidateTrustlineRead(signer.publicKey);
-      return { added: true, hash: result.hash };
+      return { added: true, hash: result.hash || submittedHash };
     } catch (cause) {
+      // Signed and sent but the outcome is unknown: never invite a resubmit.
+      if (submittedHash && isUncertainSubmissionError(cause)) {
+        throw new UncertainTrustlineSubmissionError(submittedHash, cause);
+      }
       throw formatTrustlineError(cause);
     }
   };
