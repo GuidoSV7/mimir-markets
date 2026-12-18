@@ -35,6 +35,31 @@ function lifecycleResponse(
   return null;
 }
 
+// Timeline entries reference identifiers only. Signing seeds, agent reasoning
+// and other private fields are never copied into the response.
+export type CopyTimelineEntry = {
+  step: "signal" | "policy" | "reservation" | "chain";
+  reference: string;
+  status: string;
+};
+
+function buildTimeline(
+  permission: CopyPermission,
+  signal: CopySignal,
+  result: ReturnType<typeof buildCopyExecutionDryRun>,
+): CopyTimelineEntry[] {
+  const r = result as unknown as Record<string, unknown>;
+  const reservation = typeof r.reservationId === "string" ? r.reservationId : "none";
+  const chainRef = typeof r.chainReference === "string" ? r.chainReference : "none";
+  const decision = typeof r.decision === "string" ? r.decision : "unknown";
+  return [
+    { step: "signal", reference: signal.sourcePositionId, status: "observed" },
+    { step: "policy", reference: permission.permissionId, status: decision },
+    { step: "reservation", reference: reservation, status: reservation === "none" ? "not_reserved" : "reserved" },
+    { step: "chain", reference: chainRef, status: chainRef === "none" ? "not_submitted" : "referenced" },
+  ];
+}
+
 function parsePreviewInput(value: unknown, now: number): {
   permission: CopyPermission; signal: CopySignal; context: CopyDryRunContext;
 } | null {
@@ -136,5 +161,9 @@ export async function POST(req: Request): Promise<Response> {
     );
   }
 
-  return Response.json(buildCopyExecutionDryRun(parsed), { headers: { "cache-control": "no-store" } });
+  const result = buildCopyExecutionDryRun(parsed);
+  return Response.json(
+    { ...result, timeline: buildTimeline(parsed.permission, parsed.signal, result) },
+    { headers: { "cache-control": "no-store" } },
+  );
 }
