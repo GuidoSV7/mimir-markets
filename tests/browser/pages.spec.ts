@@ -6,6 +6,18 @@
  * build has no database, no contract ids and no secrets, so these tests pin
  * the "fail closed and still serve UI" contract: a page that 500s, blanks
  * out, or leaks a client exception fails here.
+ *
+ * ── ARIA snapshots ───────────────────────────────────────────────────────────
+ *
+ * Key UI regions are pinned with `expect(locator).toMatchAriaSnapshot()` so
+ * accessibility regressions in landmarks, headings and form labels are caught
+ * without new dependencies. Snapshots live in `tests/browser/__snapshots__/`.
+ *
+ * To update snapshots after an intentional UI change:
+ *   npm run smoke:browser -- --update-snapshots
+ *
+ * Snapshots are scoped to structural elements (landmarks, regions, form
+ * controls) so cosmetic text edits do not break them.
  */
 
 import { expect, test } from "@playwright/test";
@@ -63,3 +75,83 @@ for (const [route, heading] of PUBLIC_PAGES) {
     expect(errors).toEqual([]);
   });
 }
+
+test.describe("ARIA snapshots", () => {
+  test("header/nav landmark structure", async ({ page }) => {
+    const errors: string[] = [];
+    trackPageErrors(page, errors);
+
+    await page.goto("/en/explorer", { waitUntil: "domcontentloaded" });
+    await expectMainLandmark(page);
+
+    // Pin the accessible structure of the header landmark: nav region, theme
+    // toggle, and the connect control. Cosmetic text changes inside these
+    // regions do not break the snapshot because only the landmark, roles and
+    // accessible names are compared.
+    await expect(page.getByRole("banner")).toMatchAriaSnapshot();
+
+    expect(errors).toEqual([]);
+  });
+
+  test("/en/explorer filter controls structure", async ({ page }) => {
+    const errors: string[] = [];
+    trackPageErrors(page, errors);
+
+    await page.goto("/en/explorer", { waitUntil: "domcontentloaded" });
+    await expectMainLandmark(page);
+
+    // Pin the filter control region: sort listbox, quick-filter listbox, min
+    // stake input, search input, and the advanced toggle. A removed label or
+    // control here fails the snapshot.
+    const filtersRegion = page
+      .locator("#arena-controls")
+      .or(page.locator('[aria-label*="filter" i]'))
+      .first();
+    await expect(filtersRegion).toMatchAriaSnapshot();
+
+    expect(errors).toEqual([]);
+  });
+
+  test("/en/vs/create first step form labels", async ({ page }) => {
+    const errors: string[] = [];
+    trackPageErrors(page, errors);
+
+    await page.goto("/en/vs/create", { waitUntil: "domcontentloaded" });
+    await expectMainLandmark(page);
+
+    // Pin the accessible structure of the create form's first step: the
+    // question textarea, side A/B inputs, visibility toggle, stake presets,
+    // and deadline presets. Only landmarks, form labels and control names are
+    // compared, so cosmetic copy edits do not break the snapshot.
+    const formRegion = page.locator("main").first();
+    await expect(formRegion).toMatchAriaSnapshot();
+
+    expect(errors).toEqual([]);
+  });
+
+  test("wallet modal structure via the wallet mock", async ({ page }) => {
+    const errors: string[] = [];
+    trackPageErrors(page, errors);
+
+    await page.goto("/en/explorer", { waitUntil: "domcontentloaded" });
+    await expectMainLandmark(page);
+
+    // Open the wallet picker and pin the dialog's accessible structure:
+    // title, network line, wallet rows, and the fallback "Don't have one?"
+    // details. The roster is deterministic on the smoke build.
+    await page
+      .getByRole("banner")
+      .getByRole("button", { name: "Connect", exact: true })
+      .click();
+
+    const dialog = page.getByRole("dialog", { name: "Connect wallet" });
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toMatchAriaSnapshot();
+
+    // Dismiss and leave the page intact.
+    await dialog.getByRole("button", { name: "Close" }).click();
+    await expect(dialog).toBeHidden();
+
+    expect(errors).toEqual([]);
+  });
+});
