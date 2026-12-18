@@ -7,6 +7,15 @@ use soroban_sdk::{contracterror, contracttype, Address, BytesN, String, Symbol, 
 
 pub const MAX_CHALLENGERS: u32 = 100;
 
+/// Maximum number of transitions returned by one `get_claim_history` page.
+///
+/// Each transition is its own persistent entry
+/// (`DataKey::ClaimHistoryEntry(claim_id, seq)`), so a page opens at most this
+/// many entries plus the claim's history head, whatever the number of
+/// challengers. Matches [`MAX_BATCH_SIZE`] so one simulated read stays inside
+/// the same footprint budget as a batch claim read.
+pub const MAX_HISTORY_PAGE_SIZE: u32 = 50;
+
 /// Maximum number of claim ids accepted by `get_claims_batch` in a single call.
 ///
 /// Soroban transactions have a bounded ledger-entry footprint: each claim id in
@@ -571,6 +580,94 @@ pub struct PayoutPreview {
     pub is_complete: bool,
 }
 
+
+// ── Claim history (#781) ─────────────────────────────────────────────────────
+
+/// What a recorded claim transition did.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TransitionKind {
+    /// `create_claim` escrowed the creator stake. Always seq 1 when recorded.
+    Created = 0,
+    /// `challenge_claim` accepted one challenger's stake.
+    Challenged = 1,
+    /// `resolve_claim` / `resolve_claim_versioned` recorded the verdict.
+    Resolved = 2,
+    /// `cancel_claim`: the creator withdrew an unchallenged claim.
+    Cancelled = 3,
+    /// `transition_deadline`: an unchallenged claim expired and was refunded.
+    Expired = 4,
+}
+
+/// One recorded claim transition.
+///
+/// `(claim_id, seq)` is the transition's stable identity: `seq` is assigned
+/// once, strictly increasing per claim from 1, and never reused or rewritten,
+/// so a reference handed out today still names the same transition after any
+/// number of later transitions.
+///
+/// Amounts are integer USDC atomic units (7 decimals). `amount` is the stake
+/// escrowed for `Created`/`Challenged`, the refund for `Cancelled`/`Expired`,
+/// and `0` for `Resolved` (settlement amounts stay on the claim and its
+/// payout events).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClaimTransition {
+    pub claim_id: u64,
+    pub seq: u32,
+    pub kind: TransitionKind,
+    pub from_state: ClaimState,
+    pub to_state: ClaimState,
+    /// Creator, challenger or oracle that authorized the transition. `None`
+    /// for the permissionless `transition_deadline`.
+    pub actor: Option<Address>,
+    pub amount: i128,
+    /// Decoded verdict for `Resolved`; `WinnerSide::None` otherwise.
+    pub winner_side: WinnerSide,
+    pub ledger: u32,
+    pub timestamp: u64,
+}
+
+/// Per-claim history head, stored once per claim under
+/// `DataKey::ClaimHistoryHead(claim_id)`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClaimHistoryHead {
+    /// Sequence number of the newest recorded transition (0 = none yet).
+    pub latest_seq: u32,
+    /// `true` when seq 1 is the claim's `Created` transition. `false` when
+    /// recording started on a claim that already existed before history was
+    /// tracked: transitions before seq 1 were never indexed on chain.
+    pub from_genesis: bool,
+}
+
+/// One bounded page of a claim's transition history.
+///
+/// Incomplete history is always explicit, never implied by an empty or short
+/// page:
+///   * `next_cursor` is `Some(c)` when transitions after this page exist;
+///     pass `c` back as `cursor` to continue. `None` means the page reached
+///     `latest_seq` as of this read.
+///   * `from_genesis == false` means transitions before seq 1 were never
+///     recorded on chain (the claim predates history tracking); reconstruct
+///     them from contract events / the read index instead.
+///   * `missing_seq == Some(s)` means entry `s` should exist but could not be
+///     read (its persistent entry was archived). The page stops BEFORE `s`
+///     rather than skipping it; `next_cursor` is then `Some(s)` (when later
+///     entries exist) so a caller may explicitly step past the gap.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClaimHistoryPage {
+    pub claim_id: u64,
+    pub items: Vec<ClaimTransition>,
+    /// The `cursor` this page was read after (echoed for book-keeping).
+    pub cursor: u32,
+    pub next_cursor: Option<u32>,
+    pub latest_seq: u32,
+    pub from_genesis: bool,
+    pub missing_seq: Option<u32>,
+}
+
 // ── Errors ───────────────────────────────────────────────────────────────────
 
 #[contracterror]
@@ -654,4 +751,7 @@ pub enum Error {
     /// An ownership or governance action was refused while the market is
     /// paused, so pause cannot be used to strand already-committed funds.
     Paused = 49,
+    /// `get_claim_history` was asked for more than `MAX_HISTORY_PAGE_SIZE`
+    /// transitions in one page. Refused before any storage is read.
+    HistoryPageTooLarge = 50,
 }

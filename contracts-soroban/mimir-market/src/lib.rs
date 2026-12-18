@@ -10,6 +10,7 @@
 //! `DEVIATION FROM SOLIDITY` at the point they occur.
 
 mod admin;
+mod claim_history;
 mod claims;
 pub mod contract;
 mod escrow;
@@ -70,3 +71,5 @@ mod test_payout_preview_completeness;
 #[cfg(test)]
 mod test_statement;
 mod test_settlement_verifier;
+#[cfg(test)]
+mod test_claim_history;

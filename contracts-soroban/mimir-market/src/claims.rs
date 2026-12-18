@@ -2,13 +2,14 @@
 
 use soroban_sdk::{Address, Env, String, Vec};
 
+use crate::claim_history;
 use crate::escrow;
 use crate::events;
 use crate::fees;
 use crate::storage;
 use crate::types::{
     Challenger, Claim, ClaimState, ClaimStatement, CreateParams, Error, FeeSnapshot, MarketConfig,
-    WinnerSide, BPS_DIVISOR, CHALLENGE_LOCK_SECONDS, DEFAULT_PAYOUT_BPS, MAX_CHALLENGERS, MIN_STAKE,
+    TransitionKind, WinnerSide, BPS_DIVISOR, CHALLENGE_LOCK_SECONDS, DEFAULT_PAYOUT_BPS, MAX_CHALLENGERS, MIN_STAKE,
 };
 use crate::util;
 
@@ -129,6 +130,16 @@ pub fn create_claim(env: &Env, creator: Address, params: CreateParams) -> Result
     storage::set_claim(env, id, &claim);
     storage::set_challengers(env, id, &Vec::new(env));
     storage::append_creator_claim(env, &creator, id);
+    claim_history::record(
+        env,
+        id,
+        TransitionKind::Created,
+        ClaimState::Open,
+        ClaimState::Open,
+        Some(creator.clone()),
+        params.stake_amount,
+        WinnerSide::None,
+    )?;
 
     events::EscrowSeeded {
         id,
@@ -270,6 +281,16 @@ pub fn challenge_claim(
     claim.state = ClaimState::Active;
     util::assert_claim_conservation(&claim)?;
     storage::set_claim(env, claim_id, &claim);
+    claim_history::record(
+        env,
+        claim_id,
+        TransitionKind::Challenged,
+        prev_state,
+        ClaimState::Active,
+        Some(challenger.clone()),
+        stake_amount,
+        WinnerSide::None,
+    )?;
 
     events::EscrowSeeded {
         id: claim_id,
@@ -348,6 +369,16 @@ pub fn transition_deadline(env: &Env, claim_id: u64) -> Result<(), Error> {
     .publish(env);
     
     storage::set_claim(env, claim_id, &claim);
+    claim_history::record(
+        env,
+        claim_id,
+        TransitionKind::Expired,
+        ClaimState::Open,
+        ClaimState::Cancelled,
+        None,
+        refund,
+        WinnerSide::None,
+    )?;
 
     // Cancellation is a refund: no fee. Same parked-flag semantics as
     // `cancel_claim` below: report the DELTA, because the creator may already
@@ -434,6 +465,16 @@ pub fn cancel_claim(env: &Env, claim_id: u64) -> Result<(), Error> {
     let creator = claim.creator.clone();
     util::assert_claim_conservation(&claim)?;
     storage::set_claim(env, claim_id, &claim);
+    claim_history::record(
+        env,
+        claim_id,
+        TransitionKind::Cancelled,
+        ClaimState::Open,
+        ClaimState::Cancelled,
+        Some(creator.clone()),
+        refund,
+        WinnerSide::None,
+    )?;
 
     events::ClaimStateTransitioned {
         id: claim_id,
