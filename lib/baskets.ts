@@ -549,3 +549,216 @@ export function formatMirrorAtomicUsdc(
   const trimmed = rawFraction.replace(/0+$/, "");
   return trimmed ? `${sign}${whole}.${trimmed}` : `${sign}${whole}`;
 }
+
+/**
+ * An existing or prospective position taken by a follower.
+ *
+ * Values are denominated in integer/display USDC.
+ */
+export interface FollowerPosition {
+  claimId: number;
+  agentId: string;
+  category: string;
+  mode: string;
+  amountUsdc: number;
+}
+
+/**
+ * Portfolio-level exposure breakdown across categories, modes, and agents.
+ */
+export interface PortfolioExposureBreakdown {
+  totalUsdc: number;
+  categories: Record<string, number>;
+  modes: Record<string, number>;
+  agents: Record<string, number>;
+  categoryBps: Record<string, number>;
+  modeBps: Record<string, number>;
+  agentBps: Record<string, number>;
+  categoryBars: BasketExposureBar[];
+  modeBars: BasketExposureBar[];
+  agentBars: BasketExposureBar[];
+}
+
+/**
+ * Candidate position under evaluation for mirroring.
+ */
+export interface MirrorCandidatePosition {
+  claimId: number;
+  agentId: string;
+  category?: string;
+  mode?: string;
+  mirrorUsdc: number;
+}
+
+export type FollowerMirrorPreviewStatus =
+  | "ready"
+  | "policy_breach"
+  | "insufficient_budget"
+  | "already_mirrored"
+  | "invalid";
+
+/**
+ * Detailed preview of taking a mirror position, showing remaining configured budget,
+ * before-and-after portfolio exposure, and explicit non-custodial assertions.
+ */
+export interface FollowerMirrorPreview {
+  status: FollowerMirrorPreviewStatus;
+  newPosition: FollowerPosition;
+  configuredBudgetUsdc: number;
+  remainingBudgetUsdc: number;
+  requiresUserSignature: true;
+  delegatedAuthority: false;
+  currentExposure: PortfolioExposureBreakdown;
+  projectedExposure: PortfolioExposureBreakdown;
+  policyViolations: string[];
+  policy: BasketPolicy;
+}
+
+/**
+ * Compute portfolio exposure breakdown across categories, modes, and agents.
+ */
+export function computePortfolioExposure(
+  positions: readonly FollowerPosition[],
+  policy: BasketPolicy = DEFAULT_BASKET_POLICY,
+): PortfolioExposureBreakdown {
+  const categories: Record<string, number> = {};
+  const modes: Record<string, number> = {};
+  const agents: Record<string, number> = {};
+  let totalUsdc = 0;
+
+  for (const pos of positions) {
+    if (pos.amountUsdc <= 0) continue;
+    totalUsdc += pos.amountUsdc;
+    const cat = pos.category || "general";
+    const mode = pos.mode || "pool";
+    categories[cat] = (categories[cat] ?? 0) + pos.amountUsdc;
+    modes[mode] = (modes[mode] ?? 0) + pos.amountUsdc;
+    agents[pos.agentId] = (agents[pos.agentId] ?? 0) + pos.amountUsdc;
+  }
+
+  const categoryBps: Record<string, number> = {};
+  const modeBps: Record<string, number> = {};
+  const agentBps: Record<string, number> = {};
+
+  if (totalUsdc > 0) {
+    for (const [k, v] of Object.entries(categories)) {
+      categoryBps[k] = Math.round((v / totalUsdc) * 10_000);
+    }
+    for (const [k, v] of Object.entries(modes)) {
+      modeBps[k] = Math.round((v / totalUsdc) * 10_000);
+    }
+    for (const [k, v] of Object.entries(agents)) {
+      agentBps[k] = Math.round((v / totalUsdc) * 10_000);
+    }
+  }
+
+  return {
+    totalUsdc: Math.round(totalUsdc * 100) / 100,
+    categories,
+    modes,
+    agents,
+    categoryBps,
+    modeBps,
+    agentBps,
+    categoryBars: barsFromRecord(categoryBps, policy.maxCategoryBps),
+    modeBars: barsFromRecord(modeBps, null),
+    agentBars: barsFromRecord(agentBps, policy.maxSingleAgentBps),
+  };
+}
+
+/**
+ * Preview how taking a mirror candidate affects the follower's overall portfolio exposure,
+ * checking remaining budget, category caps, and single-agent concentration limits.
+ */
+export function previewFollowerMirrorExposure(args: {
+  currentPositions: readonly FollowerPosition[];
+  pendingMirror: MirrorCandidatePosition;
+  configuredBudgetUsdc: number;
+  policy?: BasketPolicy;
+}): FollowerMirrorPreview {
+  const policy = args.policy ?? DEFAULT_BASKET_POLICY;
+  const { currentPositions, pendingMirror, configuredBudgetUsdc } = args;
+
+  const violations: string[] = [];
+  const mirrorUsdc = pendingMirror.mirrorUsdc;
+
+  if (
+    typeof mirrorUsdc !== "number" ||
+    !Number.isFinite(mirrorUsdc) ||
+    mirrorUsdc <= 0 ||
+    typeof configuredBudgetUsdc !== "number" ||
+    !Number.isFinite(configuredBudgetUsdc) ||
+    configuredBudgetUsdc < 0
+  ) {
+    violations.push("invalid_input");
+  }
+
+  const alreadyMirrored = currentPositions.some(
+    (p) => p.claimId === pendingMirror.claimId,
+  );
+  if (alreadyMirrored) {
+    violations.push("already_mirrored");
+  }
+
+  const roundedMirrorUsdc = Math.round((mirrorUsdc || 0) * 100) / 100;
+  const remainingBudgetUsdc = Math.max(
+    0,
+    Math.round(((configuredBudgetUsdc || 0) - roundedMirrorUsdc) * 100) / 100,
+  );
+
+  if (roundedMirrorUsdc > configuredBudgetUsdc) {
+    violations.push("insufficient_budget");
+  }
+
+  const newPosition: FollowerPosition = {
+    claimId: pendingMirror.claimId,
+    agentId: pendingMirror.agentId,
+    category: pendingMirror.category || "general",
+    mode: pendingMirror.mode || "pool",
+    amountUsdc: roundedMirrorUsdc,
+  };
+
+  const currentExposure = computePortfolioExposure(currentPositions, policy);
+  const projectedPositions = alreadyMirrored
+    ? [...currentPositions]
+    : [...currentPositions, newPosition];
+  const projectedExposure = computePortfolioExposure(projectedPositions, policy);
+
+  for (const bar of projectedExposure.categoryBars) {
+    if (bar.overLimit) {
+      violations.push(`category_exposure_exceeded:${bar.key}`);
+    }
+  }
+
+  for (const bar of projectedExposure.agentBars) {
+    if (bar.overLimit) {
+      violations.push(`single_agent_exposure_exceeded:${bar.key}`);
+    }
+  }
+
+  let status: FollowerMirrorPreviewStatus;
+  if (violations.includes("invalid_input")) {
+    status = "invalid";
+  } else if (violations.includes("already_mirrored")) {
+    status = "already_mirrored";
+  } else if (violations.includes("insufficient_budget")) {
+    status = "insufficient_budget";
+  } else if (violations.length > 0) {
+    status = "policy_breach";
+  } else {
+    status = "ready";
+  }
+
+  return {
+    status,
+    newPosition,
+    configuredBudgetUsdc: Math.round(configuredBudgetUsdc * 100) / 100,
+    remainingBudgetUsdc,
+    requiresUserSignature: true as const,
+    delegatedAuthority: false as const,
+    currentExposure,
+    projectedExposure,
+    policyViolations: violations,
+    policy,
+  };
+}
