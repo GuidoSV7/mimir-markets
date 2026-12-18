@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { copyPolicyHash, evaluateCopy, validateCopyPermission, worstCaseCopySpend, computeCopyUsageFromExecutions, type CopyExecutionContext, type CopyPermission, type CopySignal, type CopyUsageExecutionRow } from "../../lib/copy-trading";
+import { copyPolicyHash, copyPermissionRevision, evaluateCopy, evaluateCopyExposureReservation, validateCopyPermission, worstCaseCopySpend, computeCopyUsageFromExecutions, type CopyExecutionContext, type CopyPermission, type CopySignal, type CopyUsageExecutionRow } from "../../lib/copy-trading";
 import { buildCopyExecutionDryRun } from "../../lib/copy-execution-dry-run";
 
 // ── Every atomic figure here is 7 decimals ──────────────────────────────────
@@ -264,4 +264,72 @@ test("reset stamps are the next UTC midnight and next Monday", () => {
   assert.equal(usage.nextWeeklyResetAtMs, WEEK_START + 7 * 86_400_000);
   assert.equal(new Date(usage.nextDailyResetAtMs).toISOString(), "2026-05-29T00:00:00.000Z");
   assert.equal(new Date(usage.nextWeeklyResetAtMs).toISOString(), "2026-06-01T00:00:00.000Z");
+});
+
+test("copy exposure reservations bind exact revisions and aggregate owner caps", () => {
+  const p = permission();
+  const revision = copyPermissionRevision(p);
+  const exactUsage = {
+    dailyUsedAtomic: 7n * UNIT,
+    weeklyUsedAtomic: 27n * UNIT,
+    openExposureAtomic: 17n * UNIT,
+  };
+  assert.deepEqual(
+    evaluateCopyExposureReservation({
+      permission: p,
+      permissionRevision: revision,
+      stakeAtomic: 3n * UNIT,
+      usage: exactUsage,
+      nowMs: NOW,
+    }),
+    { ok: true },
+  );
+  assert.deepEqual(
+    evaluateCopyExposureReservation({
+      permission: p,
+      permissionRevision: `${revision}-old`,
+      stakeAtomic: 3n * UNIT,
+      usage: exactUsage,
+      nowMs: NOW,
+    }),
+    { ok: false, reason: "permission_revision_mismatch" },
+  );
+  assert.deepEqual(
+    evaluateCopyExposureReservation({
+      permission: p,
+      permissionRevision: revision,
+      stakeAtomic: 4n * UNIT,
+      usage: exactUsage,
+      nowMs: NOW,
+    }),
+    { ok: false, reason: "daily_cap" },
+  );
+  assert.deepEqual(
+    evaluateCopyExposureReservation({
+      permission: p,
+      permissionRevision: revision,
+      stakeAtomic: 4n * UNIT,
+      usage: {
+        dailyUsedAtomic: 6n * UNIT,
+        weeklyUsedAtomic: 27n * UNIT,
+        openExposureAtomic: 17n * UNIT,
+      },
+      nowMs: NOW,
+    }),
+    { ok: false, reason: "weekly_cap" },
+  );
+  assert.deepEqual(
+    evaluateCopyExposureReservation({
+      permission: p,
+      permissionRevision: revision,
+      stakeAtomic: 4n * UNIT,
+      usage: {
+        dailyUsedAtomic: 6n * UNIT,
+        weeklyUsedAtomic: 26n * UNIT,
+        openExposureAtomic: 17n * UNIT,
+      },
+      nowMs: NOW,
+    }),
+    { ok: false, reason: "open_exposure_cap" },
+  );
 });
