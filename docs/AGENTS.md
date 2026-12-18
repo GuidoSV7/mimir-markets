@@ -29,8 +29,8 @@ lib/x402/buyer.ts	x402 v2 buyer with a hard USDC budget cap (@x402/fetch)
 agents/oracle/index.ts	Off-chain AI oracle agent (LLM + local keypair)
 agents/market-creator/index.ts	Autonomous market creator (LLM + local keypair)
 agents/market-creator/draft-quality.ts	Market draft quality explanation report (wording, source, deadline checks)
-agents/market-creator/drafting.ts	LLM candidate drafting with explicit time-zone interpretation and UTC deadline normalization
-agents/market-creator/dedupe.ts	Candidate signature normalization across time zones and duplicate filtering
+agents/market-creator/drafting.ts	LLM candidate drafting with explicit time-zone interpretation and UTC deadline normalization, statement revision review digest binding, and pre-signing verification
+agents/market-creator/dedupe.ts	Candidate signature normalization across time zones, duplicate filtering, and post-revision duplicate filtering
 agents/council/	Ten AI personas that stake as economic actors
 fixtures/ledger/	Versioned public-chain captures for deterministic offline replay
 deploy/deploy.ts	Soroban build/deploy/initialize script
@@ -85,8 +85,8 @@ environment behavior.
 | `agents/oracle/index.ts` | Off-chain AI oracle agent (LLM + local keypair) |
 | `agents/market-creator/index.ts` | Autonomous market creator (LLM + local keypair) |
 | `agents/market-creator/draft-quality.ts` | Market draft quality explanation report (wording, source, deadline checks); see `docs/MARKET_DRAFT_QUALITY.md` |
-| `agents/market-creator/drafting.ts` | LLM candidate drafting with explicit time-zone interpretation and UTC deadline normalization |
-| `agents/market-creator/dedupe.ts` | Candidate signature normalization across time zones and duplicate filtering |
+| `agents/market-creator/drafting.ts` | LLM candidate drafting with explicit time-zone interpretation and UTC deadline normalization, statement revision review digest binding, and pre-signing verification |
+| `agents/market-creator/dedupe.ts` | Candidate signature normalization across time zones, duplicate filtering, and post-revision duplicate filtering |
 | `agents/council/` | Ten AI personas that stake as economic actors |
 | `fixtures/ledger/` | Versioned public-chain captures for deterministic offline replay |
 | `deploy/deploy.ts` | Soroban build/deploy/initialize script |
@@ -355,6 +355,27 @@ The market creator drafts questions and avoids duplicate generated markets befor
 
 - **Explicit time-zone interpretation and canonical UTC deadlines** (`parseExplicitDeadline`, `interpretDeadline`, `resolveCandidateDeadline`): validates that every generated deadline carries an explicit time-zone interpretation (`Z`, numeric UTC offset like `+02:00` or `-05:00`, RFC 9557 bracketed zone annotation, or an explicit IANA zone like `America/New_York`). Normalizes deadlines to canonical UTC ISO-8601 timestamps while retaining `sourceZone` and structured `deadlineInterpretation` as metadata. Rejects ambiguous local-only deadlines that omit an explicit time-zone designator, ambiguous abbreviations (`EST`, `PST`, `CET`), offset-timezone mismatches, and DST gap/ambiguity instants.
 - **Deduplication** (`filterDuplicateCandidates`, `buildCandidateSignature`): drops any candidate whose statement collides with an earlier candidate in the batch or an active on-chain claim. Cross-timezone equivalent deadlines resolve to the same canonical UTC instant in signatures, preventing duplicate market creation on-chain while preserving source zone provenance.
+## Market-creator statement revision review
+
+Before the market-creator signs `create_claim` on chain, drafted and deduplicated
+candidates pass through the statement revision review step in
+`agents/market-creator/drafting.ts` and `agents/market-creator/dedupe.ts`:
+
+- **Digest binding** (`reviewStatementRevision`, `computeStatementRevisionDigest`,
+  `buildSourceCommitment`): binds the approved statement wording (`question` and
+  any present `settlementRule`, `creatorPosition`, `counterPosition`), canonical
+  ISO-8601 `deadline`, and resolution `sourceCommitment` (derived from the
+  canonical `resolutionUrl` and optional `sourceText`, or validated when supplied
+  explicitly) into a length-framed SHA-256 digest (`statementDigest`).
+- **Post-revision deduplication** (`reviewDraftedCandidates`,
+  `filterDuplicateCandidates`, `buildCandidateSignature`): drops any candidate whose revised statement
+  collides with an earlier candidate in the batch or an active on-chain claim.
+- **Pre-signing verification** (`verifyStatementForSigning`,
+  `assertStatementApprovedForSigning`, `signApprovedCandidate`): recomputes the
+  statement digest and compares every reviewed field against the approved
+  snapshot before signing. Signing is rejected if any reviewed statement field
+  changed, if the review was not approved, or if the digest is missing or
+  mismatched.
 
 ## Traders
 
