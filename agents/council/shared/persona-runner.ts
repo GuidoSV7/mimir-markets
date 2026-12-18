@@ -171,7 +171,7 @@ export async function evaluatePersonaForClaim(
   }
 
   // Confident enough to stake. Size with Kelly, capped at 10% of bankroll.
-  // Note: the banzroll cap is enforced inside runPersonaForClaim where the
+  // Note: the bankroll cap is enforced inside runPersonaForClaim where the
   // wallet balance is read. Here we surface the base stake from the spec.
   return {
     shouldStake: true,
@@ -217,7 +217,7 @@ export async function runPersonaForClaim(
   // USDC bankroll — keep a 2x stake buffer so we never drain stakes dry. Fees are
   // XLM and separate, so staking cannot strand a persona for fees.
   const balances = await readAgentBalances(address);
-  const baseStakeUsdc = persona.stakeUsdc ?? DEFAULT_STAKE_USDC ;
+  const baseStakeUsdc = persona.stakeUsdc ?? DEFAULT_STAKE_USDC;
   if (balances.usdc === null) {
     console.log(`[council:${persona.slug}] no USDC trustline — run "npm run agents:fund"`);
     return null;
@@ -254,7 +254,7 @@ export async function runPersonaForClaim(
   const txHash = staked.txHash;
 
   console.log(
-    `[council:${persona.slug}] ✓ Staked ${stakeUsdc} USDC, on claim #${claim.id} — ${staked.explorerUrl ?? tyHash}`,
+    `[council:${persona.slug}] ✓ Staked ${stakeUsdc} USDC, on claim #${claim.id} — ${staked.explorerUrl ?? txHash}`,
   );
   console.log(`[council:${persona.slug}]   ${decision.rationale.slice(0, 160)}`);
 

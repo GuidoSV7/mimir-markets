@@ -144,6 +144,21 @@ trustline makes the Stellar Asset Contract transfer fail — is parked as a
 withdrawable balance rather than failing the whole settlement
 (`escrow::push_or_park`, tested by `a_blocked_challenger_has_their_payout_parked`).
 
+### Partial settlements, refunds, fees and incomplete history
+
+The off-chain portfolio statement is derived from indexed events and is checked
+against totals computed independently of the production reducer. Fixtures in
+`tests/node/portfolio-statement-comparison.fixtures.ts` are synthetic and
+deterministic: they cover partial settlements (a claim settled in several pulls
+with a remainder), refunds (cancelled claims and parked refunds), fees (profit-only
+fee snapshots with and without a recipient), and incomplete history (events that
+are missing or arrive out of order, which must be reported rather than silently
+totalled). The expected totals are summed directly from the fixture events with
+integer atomic-USDC arithmetic and compared against the reducer output in
+`lib/portfolio-performance.ts`. A boundary case with a missing settlement event
+asserts the statement is flagged incomplete instead of reporting a partial total
+as final.
+
 ### Cancellation is guarded against active claims
 
 `cancel_claim` is the one lifecycle transition where the creator — not the oracle —
