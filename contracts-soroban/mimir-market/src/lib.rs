@@ -55,3 +55,5 @@ mod test_rematch_status;
 #[cfg(test)]
 mod test_oracle_timelock;
 mod test_budgets;
+#[cfg(test)]
+mod test_resolution_expiration_policy;
