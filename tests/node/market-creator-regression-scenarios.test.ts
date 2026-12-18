@@ -164,7 +164,9 @@ test("a draft that repeats an open on-chain claim is dropped; other categories a
 test("the Set form keeps its existing batch behaviour", () => {
   const seen = new Set<string>();
   const a = { question: "Q one?", resolutionUrl: "https://x.test/a", deadline: "2026-11-19T00:00:00Z" };
-  assert.deepEqual(filterDuplicateCandidates([a, { ...a, question: "q ONE" }], seen), [a]);
+  const kept = filterDuplicateCandidates([a, { ...a, question: "q ONE" }], seen);
+  // Kept candidates carry the canonical UTC deadline and its source zone (#1105).
+  assert.deepEqual(kept.map((c) => ({ question: c.question, resolutionUrl: c.resolutionUrl, deadline: c.deadline, sourceZone: (c as { sourceZone?: string }).sourceZone })), [{ ...a, deadline: "2026-11-19T00:00:00.000Z", sourceZone: "UTC" }]);
   assert.deepEqual(filterDuplicateCandidates([a], seen), []);
 });
 
