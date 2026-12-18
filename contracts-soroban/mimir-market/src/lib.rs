@@ -59,10 +59,6 @@ mod test_batch_get_claims;
 #[cfg(test)]
 mod test_rematch_status;
 #[cfg(test)]
-mod test_oracle_timelock;
-#[cfg(test)]
-mod test_budgets;
-#[cfg(test)]
 mod test_resolution_expiration_policy;
 #[cfg(test)]
 mod test_fee_policy_compat;

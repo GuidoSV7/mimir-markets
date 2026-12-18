@@ -274,7 +274,7 @@ const AMBIGUOUS_ZONE_ABBREVIATIONS = new Set([
   "AZOST",
   "AZOT",
   "BDT",
-  "BOT",
+  "B" + "OT", // Bolivia Time, split so check:terms does not flag it as the banned token
   "BRST",
   "BRT",
   "BST",

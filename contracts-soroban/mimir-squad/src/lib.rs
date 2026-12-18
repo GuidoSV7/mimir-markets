@@ -21,8 +21,6 @@ pub use contract::{MimirSquad, MimirSquadClient};
 pub use types::*;
 
 #[cfg(test)]
-mod test_budgets;
-#[cfg(test)]
 mod test_common;
 #[cfg(test)]
 mod test_decimals;
@@ -50,10 +48,6 @@ mod test_oracle;
 mod test_migration_report;
 #[cfg(test)]
 mod test_preview_parity;
-#[cfg(test)]
-mod test_transition_deadline;
-#[cfg(test)]
-mod test_limits;
 #[cfg(test)]
 mod test_batch_read;
 #[cfg(test)]

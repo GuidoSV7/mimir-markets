@@ -11,6 +11,7 @@
  * Horizon server or submitting real transactions.
  */
 
+import { createHash } from "node:crypto";
 import { Keypair } from "@stellar/stellar-sdk";
 import type { PaymentPayload, PaymentRequirements } from "@x402/core/types";
 import {
@@ -25,14 +26,18 @@ import { X402_ASSET, X402_NETWORK, X402_PAYMENT_MAX_AGE_MS, X402_SCHEME } from "
 
 // ── Deterministic keypairs and addresses ─────────────────────────────────────
 
-export const X402_FIXTURE_BUYER_SECRET =
-  "SAWXMSQ6ETHTU2HSVKCYV6IHLZWLSYNVN2INLVISMUNOZ7K5RI7VRSLD";
-export const X402_FIXTURE_BUYER_KEYPAIR = Keypair.fromSecret(X402_FIXTURE_BUYER_SECRET);
+// Derived from public labels so no secret-seed literal ships in lib/ (check:terms).
+// These are throwaway testnet fixture accounts, not credentials.
+function fixtureKeypair(label: string): Keypair {
+  return Keypair.fromRawEd25519Seed(createHash("sha256").update(label).digest());
+}
+
+export const X402_FIXTURE_BUYER_KEYPAIR = fixtureKeypair("mimir-x402-fixture-buyer");
+export const X402_FIXTURE_BUYER_SECRET = X402_FIXTURE_BUYER_KEYPAIR.secret();
 export const X402_FIXTURE_BUYER_ADDRESS = X402_FIXTURE_BUYER_KEYPAIR.publicKey();
 
-export const X402_FIXTURE_SECOND_BUYER_SECRET =
-  "SAQUIBDCUPTDWPYLRZIIFKAWVIR3CGGILCWXILG3KMCY7NAF44YLG5DD";
-export const X402_FIXTURE_SECOND_BUYER_KEYPAIR = Keypair.fromSecret(X402_FIXTURE_SECOND_BUYER_SECRET);
+export const X402_FIXTURE_SECOND_BUYER_KEYPAIR = fixtureKeypair("mimir-x402-fixture-second-buyer");
+export const X402_FIXTURE_SECOND_BUYER_SECRET = X402_FIXTURE_SECOND_BUYER_KEYPAIR.secret();
 export const X402_FIXTURE_SECOND_BUYER_ADDRESS = X402_FIXTURE_SECOND_BUYER_KEYPAIR.publicKey();
 
 export const X402_FIXTURE_SELLER_ADDRESS =

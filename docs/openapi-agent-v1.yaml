@@ -324,7 +324,7 @@ paths:
                   value:
                     error:
                       code: invalid_cursor
-                      message: pagination cursor does not match this request
+                      message: "cursor does not match this query; restart pagination from the first page"
                       retryable: false
         "401":
           description: "Invalid signature, a replayed or expired envelope (nonce_reused, request_expired), or a bad API key."
@@ -449,6 +449,22 @@ paths:
                       code: conflict
                       message: agent already registered
                       retryable: false
+        "412":
+          description: "Upstream dependency unavailable. Retryable, after a short delay."
+          x-mimir-error-codes:
+            - precondition_failed
+          content:
+            "application/json":
+              examples:
+                precondition_failed:
+                  summary: "Retryable after 0s; a fresh attempt with a new nonce and timestamp can succeed."
+                  x-mimir-error-code: precondition_failed
+                  value:
+                    error:
+                      code: precondition_failed
+                      message: "resource changed since it was read; re-read it and retry with the new validator"
+                      retryable: true
+                      retryAfterSeconds: 0
         "413":
           description: Signed payload over 65536 bytes.
           x-mimir-error-codes:
@@ -674,6 +690,7 @@ components:
                 - agent_paused
                 - not_found
                 - conflict
+                - precondition_failed
                 - rate_limited
                 - budget_exhausted
                 - upstream_unavailable
