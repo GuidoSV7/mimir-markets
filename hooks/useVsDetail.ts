@@ -172,6 +172,8 @@ export interface UseVsDetailResult {
    * null. While `isChallengeRecoveryBlocking(challengeRecovery)` holds, the
    * page must not present a second stake action.
    */
+  /** Address whose trustline authorization was just cleared, so submit can say so. */
+  authorizationClearedFor: string | null;
   challengeRecovery: ChallengeRecoveryRecord | null;
   /** True while a bounded recovery status check is in flight. */
   challengeRecoveryChecking: boolean;

@@ -133,6 +133,16 @@ export const REVIEWED_PACKAGE_SCRIPTS: Readonly<Record<string, ReviewedScriptSpe
     category: "test",
     supportsArgForwarding: true,
   },
+  "test:visual": {
+    command: "playwright test --config=playwright.visual.config.ts",
+    category: "test",
+    supportsArgForwarding: true,
+  },
+  "test:visual:update": {
+    command: "playwright test --config=playwright.visual.config.ts --update-snapshots",
+    category: "test",
+    supportsArgForwarding: true,
+  },
   "test:api-fixtures": {
     command: "node scripts/run-node-tests.mjs api-contract-fixtures",
     category: "test",
