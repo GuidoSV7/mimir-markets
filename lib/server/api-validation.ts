@@ -32,6 +32,31 @@ export function parsePositiveIntegerParam(value: string | undefined): number | n
   return parsed;
 }
 
+export const CHALLENGE_OPPORTUNITIES_MAX_LIMIT = 100;
+
+const CANONICAL_POSITIVE_INTEGER_PATTERN = /^[1-9]\d*$/;
+
+/**
+ * Parse a `limit` query value written as a canonical decimal integer.
+ *
+ * Only plain digits without a leading zero, sign, decimal point, exponent,
+ * hex prefix or surrounding whitespace are accepted, and the value must lie
+ * between 1 and `max`. Anything else returns null so the caller can reject it
+ * instead of silently truncating or clamping.
+ */
+export function parseCanonicalLimitParam(value: string, max: number): number | null {
+  if (!CANONICAL_POSITIVE_INTEGER_PATTERN.test(value)) {
+    return null;
+  }
+
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > max) {
+    return null;
+  }
+
+  return parsed;
+}
+
 /**
  * Parse a Stellar address out of a route parameter.
  *

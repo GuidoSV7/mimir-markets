@@ -1,6 +1,10 @@
 import { NextResponse } from "next/server";
 
 import { apiError } from "@/lib/api/errors";
+import {
+  CHALLENGE_OPPORTUNITIES_MAX_LIMIT,
+  parseCanonicalLimitParam,
+} from "@/lib/server/api-validation";
 import { getChallengeOpportunities } from "@/lib/server/challenge-opportunities";
 
 export const dynamic = "force-dynamic";
@@ -15,14 +19,20 @@ export async function GET(request: Request) {
     const { searchParams } = new URL(request.url);
     const locale = searchParams.get("locale") === "es" ? "es" : "en";
     const limitValue = searchParams.get("limit");
-    const limit =
-      limitValue && limitValue.trim().length > 0
-        ? Number.parseInt(limitValue, 10)
-        : undefined;
+    let limit: number | undefined;
 
-    if (limitValue && (!Number.isFinite(limit) || Number.isNaN(limit!))) {
-      const err = apiError("invalid_request", "limit must be a valid integer", { field: "limit" });
-      return NextResponse.json(err.body, { status: err.status, headers: err.headers });
+    // A missing or empty `limit` keeps the read index default.
+    if (limitValue) {
+      const parsed = parseCanonicalLimitParam(limitValue, CHALLENGE_OPPORTUNITIES_MAX_LIMIT);
+      if (parsed === null) {
+        const err = apiError(
+          "invalid_request",
+          `limit must be between 1 and ${CHALLENGE_OPPORTUNITIES_MAX_LIMIT}`,
+          { field: "limit" },
+        );
+        return NextResponse.json(err.body, { status: err.status, headers: err.headers });
+      }
+      limit = parsed;
     }
 
     const result = await getChallengeOpportunities({

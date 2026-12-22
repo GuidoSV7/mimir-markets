@@ -4,7 +4,9 @@ import test from "node:test";
 import { StrKey } from "@stellar/stellar-sdk";
 
 import {
+  CHALLENGE_OPPORTUNITIES_MAX_LIMIT,
   parseAddressParam,
+  parseCanonicalLimitParam,
   parseInviteKey,
   parsePositiveIntegerParam,
 } from "../../lib/server/api-validation";
@@ -19,6 +21,34 @@ test("parsePositiveIntegerParam rejects missing and invalid ids", () => {
   assert.equal(parsePositiveIntegerParam("-1"), null);
   assert.equal(parsePositiveIntegerParam("1.2"), null);
   assert.equal(parsePositiveIntegerParam("abc"), null);
+});
+
+test("parseCanonicalLimitParam accepts canonical integers within range", () => {
+  assert.equal(CHALLENGE_OPPORTUNITIES_MAX_LIMIT, 100);
+  for (const value of ["1", "8", "100"]) {
+    assert.equal(parseCanonicalLimitParam(value, CHALLENGE_OPPORTUNITIES_MAX_LIMIT), Number(value));
+  }
+});
+
+test("parseCanonicalLimitParam rejects out-of-range and non-canonical values", () => {
+  for (const value of [
+    "0",
+    "-3",
+    "101",
+    "99999",
+    "1".repeat(30),
+    "5abc",
+    "1.5",
+    "08",
+    "+8",
+    "1e1",
+    "0x8",
+    " 8 ",
+    "   ",
+    "",
+  ]) {
+    assert.equal(parseCanonicalLimitParam(value, CHALLENGE_OPPORTUNITIES_MAX_LIMIT), null, JSON.stringify(value));
+  }
 });
 
 // Circle's real Stellar Testnet USDC issuer — a known-good G… strkey, so the

@@ -107,6 +107,7 @@ import {
   reasoningEventId,
 } from "@/lib/reasoning/schema";
 import {
+  CHALLENGE_OPPORTUNITIES_MAX_LIMIT,
   INVITE_KEY_PATTERN,
   parseAddressParam,
   parseInviteKey,
@@ -1699,7 +1700,7 @@ export function buildPublicEndpointExamples(): PublicEndpointExample[] {
 
     // /api/challenge-opportunities
     opportunitiesOk,
-    apiErrorExample("/api/challenge-opportunities", "invalidLimit", "`limit` query parameter is not a valid integer.", "invalid_request", "limit must be a valid integer", { field: "limit" }),
+    apiErrorExample("/api/challenge-opportunities", "invalidLimit", `\`limit\` query parameter is not a canonical integer between 1 and ${CHALLENGE_OPPORTUNITIES_MAX_LIMIT}.`, "invalid_request", `limit must be between 1 and ${CHALLENGE_OPPORTUNITIES_MAX_LIMIT}`, { field: "limit" }),
     apiErrorExample("/api/challenge-opportunities", "featureDisabled", "`NEXT_PUBLIC_FEATURE_SOURCE_DRAFTS` is not enabled.", "not_found", "Challenge opportunities are not enabled"),
     apiErrorExample("/api/challenge-opportunities", "internalError", "Unexpected failure building challenge opportunities.", "internal_error", "Unable to load challenge opportunities"),
     apiErrorExample("/api/challenge-opportunities", "upstreamUnavailable", "Draft generator upstream is not configured or unavailable.", "upstream_unavailable", "Draft generator is not configured"),
@@ -2060,8 +2061,8 @@ export function buildPublicOpenApiDocument(): YamlValue {
             name: "limit",
             in: "query",
             required: false,
-            description: "Maximum number of opportunities to return (`Number.parseInt(limit, 10)`).",
-            schema: { type: "integer", minimum: 1 },
+            description: `Maximum number of opportunities to return, written as a canonical decimal integer between 1 and ${CHALLENGE_OPPORTUNITIES_MAX_LIMIT} (no sign, leading zero, decimal point, exponent, or whitespace). Defaults to 6 when omitted or empty; any other value is rejected with 400 \`invalid_request\` and a field-level error on \`limit\`.`,
+            schema: { type: "integer", minimum: 1, maximum: CHALLENGE_OPPORTUNITIES_MAX_LIMIT },
           },
         ],
         responses: buildResponsesForPath("/api/challenge-opportunities", examples, schemas),

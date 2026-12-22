@@ -4304,10 +4304,11 @@ paths:
         - name: limit
           in: query
           required: false
-          description: "Maximum number of opportunities to return (`Number.parseInt(limit, 10)`)."
+          description: "Maximum number of opportunities to return, written as a canonical decimal integer between 1 and 100 (no sign, leading zero, decimal point, exponent, or whitespace). Defaults to 6 when omitted or empty; any other value is rejected with 400 `invalid_request` and a field-level error on `limit`."
           schema:
             type: integer
             minimum: 1
+            maximum: 100
       responses:
         "200":
           description: List source-backed challenge and claim creation opportunities.
@@ -4533,12 +4534,12 @@ paths:
                         description: Ambient server trace ID when executed inside a traced route.
               examples:
                 invalidLimit:
-                  summary: "`limit` query parameter is not a valid integer."
+                  summary: "`limit` query parameter is not a canonical integer between 1 and 100."
                   x-mimir-error-code: invalid_request
                   value:
                     error:
                       code: invalid_request
-                      message: limit must be a valid integer
+                      message: limit must be between 1 and 100
                       retryable: false
                       field: limit
         "404":
